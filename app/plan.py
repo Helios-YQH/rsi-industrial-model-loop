@@ -10,7 +10,13 @@ import hashlib
 import json
 import re
 
-MAX_JOBS = 2
+MAX_JOBS = 4
+JOBS_PER_DATASET = {"A": 4, "B": 3, "C": 2}
+
+
+def job_limit(dataset):
+    """Candidate budget per dataset: A is cheapest, C is the resource hog."""
+    return JOBS_PER_DATASET.get(str(dataset or "").upper(), 2)
 ALLOWED_PREP = ("inherit", "official", "robust", "per_sample", "per_sensor", "log_robust", "sqrt_robust", "power25_robust", "per_regime")
 ALLOWED_INIT = ("parent", "baseline")
 ALLOWED_SCHEDULE = ("constant", "cosine")
@@ -92,7 +98,7 @@ def _job_name(value, index):
     return name
 
 
-def validate_plan(plan):
+def validate_plan(plan, limit=MAX_JOBS):
     """Return a safe job list; an empty list means the caller must use the default.
 
     Accepts both the ``{"jobs": [...]}`` reply shape and a bare list, because the
@@ -107,7 +113,7 @@ def validate_plan(plan):
     if not isinstance(jobs, list):
         return []
     validated, seen = [], set()
-    for index, raw in enumerate(jobs[:MAX_JOBS], 1):
+    for index, raw in enumerate(jobs[:limit], 1):
         job = validate_job(raw, index)
         if job is None:
             continue
@@ -124,32 +130,64 @@ def job_hash(job):
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
-def dedupe_plan(plan, history):
-    """Drop jobs whose configuration was already executed or appears twice in the plan.
+def _train_fingerprint(record):
+    """Training-projection fingerprint of a round (None for records from older images)."""
+    data = ((record.get("configuration") or {}).get("data_fingerprint") or {}).get("train") or {}
+    value = data.get("sha256") if isinstance(data, dict) else None
+    return value or None
 
-    Returns ``(kept, dropped)``; ``dropped`` entries carry the job name and config hash so
-    the caller can trace why a candidate was pruned.
+
+def _history_keys(record):
+    """Keys used to decide whether a job was already executed."""
+    configuration = record.get("configuration") or {}
+    train_id = _train_fingerprint(record)
+    parent_id = configuration.get("parent")
+    keys = set()
+    for result in configuration.get("results") or ():
+        job = result.get("job") or {}
+        if not job:
+            continue
+        base = job_hash(job)
+        if job.get("init") == "parent":
+            keys.add((base, train_id, parent_id))
+        else:
+            keys.add((base, train_id, None))
+    return keys
+
+
+def dedupe_plan(plan, history, fingerprint=None, parent_id=None, keep_names=()):
+    """Drop jobs already executed on the same data/parent, or duplicated in the plan.
+
+    ``init=baseline`` jobs always start from the official baseline, so the training
+    projection is their continuity boundary.  ``init=parent`` jobs also depend on the
+    parent, so they may run again after the parent changes.  ``keep_names`` marks
+    canaries that must be re-measured even when they repeat.
     """
     seen = set()
     for record in history or ():
-        for result in ((record.get("configuration") or {}).get("results") or []):
-            job = result.get("job") or {}
-            if job:
-                seen.add(job_hash(job))
-    kept, dropped = [], []
+        seen |= _history_keys(record)
+    train_id = (((fingerprint or {}).get("train") or {}).get("sha256"))
+    keep = set(keep_names or ())
+    kept, dropped, kept_hashes = [], [], set()
     for job in plan:
-        fingerprint = job_hash(job)
-        if fingerprint in seen:
-            dropped.append({"name": job.get("name"), "hash": fingerprint, "reason": "already_executed"})
+        base = job_hash(job)
+        if job.get("name") in keep:
+            kept.append(job)
+            kept_hashes.add(base)
             continue
-        if fingerprint in {job_hash(item) for item in kept}:
-            dropped.append({"name": job.get("name"), "hash": fingerprint, "reason": "duplicate_in_plan"})
+        key = (base, train_id, parent_id if job.get("init") == "parent" else None)
+        if key in seen:
+            dropped.append({"name": job.get("name"), "hash": base, "reason": "already_executed"})
+            continue
+        if base in kept_hashes:
+            dropped.append({"name": job.get("name"), "hash": base, "reason": "duplicate_in_plan"})
             continue
         kept.append(job)
+        kept_hashes.add(base)
     return kept, dropped
 
 
-def ensure_floor(plan, baseline_recipes):
+def ensure_floor(plan, baseline_recipes, limit=MAX_JOBS):
     """Guarantee one floor (known-best baseline recipe) job per round, without duplicating it.
 
     Baseline recipes are reserved a slot first so a full agent plan cannot push them out.
@@ -163,8 +201,8 @@ def ensure_floor(plan, baseline_recipes):
         if job_hash(job) not in fingerprints:
             added.append(job)
             fingerprints.add(job_hash(job))
-    budget = max(0, MAX_JOBS - len(added))
-    return (list(plan)[:budget] + floor)[:MAX_JOBS], added
+    budget = max(0, limit - len(added))
+    return (list(plan)[:budget] + floor)[:limit], added
 
 
 def default_jobs(dataset):

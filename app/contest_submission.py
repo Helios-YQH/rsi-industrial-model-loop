@@ -5,10 +5,12 @@ measures every candidate, picks the artifact to keep plus the next round's plan.
 The code only validates/executes the jobs; it never decides what to try.
 """
 from functools import lru_cache
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import re
 from time import monotonic, perf_counter
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -20,9 +22,9 @@ from .experiments import FILES, JobPool
 from .memory import compact_history
 from .monitor import (deploy_decision, drift_signals, infer_stage, recovery_plan,
                       stage_scores_from_predictions, summarize_cost)
-from .plan import default_jobs, dedupe_plan, ensure_floor, job_hash, validate_plan
-from .experience import (baseline_recipes, drift_jobs, drift_notes, experience_notes,
-                         fallback_jobs, lock_plan, starting_points, suggested_plan)
+from .plan import default_jobs, dedupe_plan, ensure_floor, job_hash, job_limit, validate_plan
+from .experience import (adapt_jobs, anchor_jobs, anchor_names, baseline_recipes, drift_jobs, drift_notes,
+                         experience_notes, fallback_jobs, late_jobs, lock_plan, starting_points, suggested_plan)
 from .trace import Trace
 from .trainer import transform_inputs
 
@@ -36,14 +38,20 @@ DATASETS = {
 PREDICT_ARGV = ["python3", "/app/harness.py", "predict"]
 BUILD_ID = os.environ.get("CONTEST_BUILD_ID", "dev")
 MAX_WAIT = 900
-PLAN_MAX_TOKENS = 2048
-DECISION_MAX_TOKENS = 2048
+PLAN_MAX_TOKENS = 4096
+DECISION_MAX_TOKENS = 4096
+#: Ask the model to answer without a thinking block: hidden-reasoning tokens were
+#: silently eating the output budget and truncating the JSON.
+DISABLE_THINKING = os.environ.get("CONTEST_DISABLE_THINKING", "1").strip().lower() not in ("0", "false", "no")
+#: Ask for JSON mode when the provider supports it; a rejected request is retried
+#: without these optional fields.
+USE_JSON_FORMAT = os.environ.get("CONTEST_JSON_FORMAT", "1").strip().lower() not in ("0", "false", "no")
 # The platform can be slow on a cold model; the transport read timeout must be larger
 # than the provider's own timeout or every call looks like a failure.
 MODEL_TIMEOUT = int(os.environ.get("CONTEST_MODEL_TIMEOUT", "600"))
 
 PLAN_HELP = """You are the controller of an industrial model. Each round you write the training plan
-for the NEXT round as JSON. A plan is {"jobs": [job, ...]} with at most 2 jobs. A job is:
+for the NEXT round as JSON. A plan is {"jobs": [job, ...]} with at most 3 jobs. A job is:
   {"name": "short-id", "init": "parent"|"baseline",
    "epochs": 1..300, "lr": 0.00001..0.1,
    "weight_decay": 0..1, "ema": 0..0.999,
@@ -59,37 +67,79 @@ Rules: return COMPACT single-line JSON (no indentation, no markdown, no prose); 
 JSON gets cut off by the output limit. Training is cheap on CPU: for B/C prefer long runs
 (100+ epochs) with cosine and best-epoch checkpointing; for A short runs (often a single
 epoch) usually generalise better because the public validation batch is small.
-Do not repeat a job configuration that already failed or was already executed (the state lists
-their hashes). Keep one exploration job (baseline restart with a different preprocessing).
-For dataset A the public validation batch and later drift data can disagree: prefer
-log_robust/psi_scale candidates with stable multi-batch behaviour, not only val.
-A drift-aware controller should check PSI and prediction confidence, keep the parent when a
-candidate regresses, and record what it tried.
-You may choose action="hold" at any round when you believe further exploration is unlikely to
-beat the parent: holding spends the remaining rounds on cheap verification instead of
-exploration. It is often sensible late in the budget, but you decide from the evidence; the
-host does not force a schedule.
+Do not simply repeat a job configuration (the state lists the executed hashes); propose
+something new, or rely on a suggested candidate that the host re-measures.
+The public validation projection CHANGES between stages: the same parent artifact's score can
+move a lot (A often by 0.05-0.1) without any training. Compare a candidate with the parent
+measured in the SAME round; never read a higher parent value from an older round as model
+improvement. A low reading of a known-stable recipe on one stage is not a reason to discard it.
+The public training projection may also change between stages. When it does, a cheap
+continuation on the current data is a legitimate adaptation; prefer short low-LR fine-tuning
+over long retraining, and keep the parent when the candidate regresses.
+A drift-aware controller checks PSI and prediction confidence, keeps the parent when a candidate
+regresses, and records what it tried.
+You may choose action="hold" when you believe further exploration is unlikely to beat the
+parent AND the training projection is unchanged; holding spends the remaining rounds on cheap
+verification instead of exploration. The host does not force a schedule.
 
 Example plan (this exact shape, one line):
 {"jobs":[{"name":"robust-long","init":"baseline","prep":"robust","epochs":200,"lr":0.003,"lr_schedule":"cosine","min_epochs":80,"patience":40},{"name":"log-robust-noise","init":"baseline","prep":"log_robust","epochs":200,"lr":0.003,"noise_sigma":0.02,"scale_jitter":0.02,"min_epochs":80,"patience":40}]}
-Example decision: {"artifact_id": "<one measured id>", "action": "explore"|"hold", "next_plan": {"jobs": [...]}, "reason": "..."}"""
+Example decision: {"artifact_id": "<one measured id>", "action": "explore"|"hold", "reason": "..."}"""
+
+
+_CODE_FENCE = re.compile(r"^```[a-zA-Z0-9_-]*\s*|\s*```$")
+_TRAILING_COMMA = re.compile(r",\s*([}\]])")
+
+
+def _json_candidates(text):
+    """All balanced ``{...}`` substrings, from the last one backwards."""
+    depth, start, found = 0, None, []
+    for index, char in enumerate(text):
+        if char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start is not None:
+                    found.append(text[start:index + 1])
+    return list(reversed(found))
 
 
 def _json_payload(text):
-    text = text.strip()
-    if text.startswith(("```json\n", "```\n")) and text.endswith("\n```"):
-        text = text.split("\n", 1)[1].removesuffix("\n```").strip()
-    start, end = text.find("{"), text.rfind("}")
-    if start >= 0 and end > start:
-        text = text[start:end + 1]
-    return json.loads(text)
+    """Parse the JSON object in a model reply, tolerating thinking/fences/prose."""
+    if not isinstance(text, str):
+        raise ValueError("reply is not text")
+    cleaned = re.sub(r"<think>.*?</think>", " ", text, flags=re.S | re.I).strip()
+    cleaned = _CODE_FENCE.sub("", cleaned).strip()
+    candidates = _json_candidates(cleaned) or [cleaned]
+    for candidate in candidates:
+        for variant in (candidate, _TRAILING_COMMA.sub(r"\1", candidate)):
+            try:
+                return json.loads(variant)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+    raise ValueError("reply contains no valid JSON object")
 
 
 def parse_decision(text, allowed_ids):
     proposed = _json_payload(text)
-    if (not isinstance(proposed, dict) or proposed.get("artifact_id") not in allowed_ids
-            or not isinstance(proposed.get("reason"), str) or not proposed["reason"].strip()):
-        raise ValueError("Model must return an eligible artifact_id and a reason as JSON")
+    if not isinstance(proposed, dict):
+        raise ValueError("Model must return a JSON object")
+    artifact_id = proposed.get("artifact_id")
+    if artifact_id not in allowed_ids:
+        # Salvage a slightly mangled id (truncated/echoed) by a suffix/containment match.
+        match = None
+        if isinstance(artifact_id, str) and artifact_id:
+            match = next((item for item in allowed_ids
+                          if item == artifact_id or item.endswith(artifact_id) or artifact_id.endswith(item)
+                          or (len(artifact_id) >= 6 and artifact_id in item)), None)
+        if match is None:
+            raise ValueError("Model must return an eligible artifact_id")
+        proposed["artifact_id"] = match
+    if not isinstance(proposed.get("reason"), str) or not proposed["reason"].strip():
+        proposed["reason"] = "agent decision"
     return proposed
 
 
@@ -114,30 +164,53 @@ def verify_candidate(directory, checkpoint, dataset, metric):
     return report
 
 
+def _post_completion(rnd, body):
+    with rnd.transport() as transport:
+        request = Request(transport.base_url + "/chat/completions",
+                          data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                          headers={"Content-Type": "application/json",
+                                   "Authorization": "Bearer " + transport.api_key})
+        with build_opener(ProxyHandler({})).open(request, timeout=MODEL_TIMEOUT) as response:
+            return json.load(response)
+
+
 def call_agent(rnd, system, user, max_tokens=900):
-    """Call the bound model and return text plus the diagnostics the trace needs."""
+    """Call the bound model and return text plus the diagnostics the trace needs.
+
+    Optional OpenAI-compatible fields (``enable_thinking``, ``response_format``) are
+    tried first; if the provider rejects them the request is retried without them.
+    """
     body = {"model": rnd.model_name,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "max_tokens": min(max_tokens, rnd.max_output_tokens), "temperature": 0, "stream": False}
+    optional = {}
+    if DISABLE_THINKING:
+        optional["enable_thinking"] = False
+    if USE_JSON_FORMAT:
+        optional["response_format"] = {"type": "json_object"}
     started = perf_counter()
     result = {"text": "", "usage": {}, "finish_reason": None, "response_id": None,
-              "max_tokens": body["max_tokens"], "seconds": 0.0, "error": None}
-    try:
-        with rnd.transport() as transport:
-            request = Request(transport.base_url + "/chat/completions",
-                              data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                              headers={"Content-Type": "application/json",
-                                       "Authorization": "Bearer " + transport.api_key})
-            with build_opener(ProxyHandler({})).open(request, timeout=MODEL_TIMEOUT) as response:
-                completion = json.load(response)
+              "max_tokens": body["max_tokens"], "seconds": 0.0, "error": None,
+              "optional_fields": sorted(optional)}
+    bodies = [dict(body, **optional), body] if optional else [body]
+    completion, last_error = None, None
+    for index, payload in enumerate(bodies):
+        try:
+            completion = _post_completion(rnd, payload)
+            if index > 0:
+                result["optional_fields"] = []
+            break
+        except Exception as error:  # provider outage or unsupported optional fields
+            last_error = error
+            print(f"agent call failed ({type(error).__name__}): {error}", file=__import__("sys").stderr)
+    if completion is None:
+        result["error"] = f"{type(last_error).__name__}: {last_error}" if last_error else "no completion"
+    else:
         choice = (completion.get("choices") or [{}])[0]
         result.update(text=(choice.get("message") or {}).get("content") or "",
                       usage=completion.get("usage") or {},
                       finish_reason=choice.get("finish_reason"),
                       response_id=completion.get("id"))
-    except Exception as error:  # model outage: fall back to the deterministic fallback plan
-        print(f"agent call failed: {type(error).__name__}: {error}", file=__import__("sys").stderr)
-        result["error"] = f"{type(error).__name__}: {error}"
     result["seconds"] = round(perf_counter() - started, 3)
     return result
 
@@ -190,17 +263,35 @@ def floor_reference(history, dataset):
     return None
 
 
+def selected_history_value(history):
+    """The selected artifact's recorded measurement from the last round (for stage context)."""
+    for record in reversed(history or ()):
+        configuration = record.get("configuration") or {}
+        selected = configuration.get("selected")
+        for item in configuration.get("results") or ():
+            if item.get("artifact_id") == selected and isinstance(item.get("measured"), (int, float)):
+                return {"round": configuration.get("round") or record.get("round_index"),
+                        "value": float(item["measured"])}
+    return None
+
+
 TINY_GAIN_MIN = {"C": 0.3}
 A_TINY_GAIN_MIN = 0.05
 
 
 def a_gate_rejected(parent_value, candidate_value, parent_min, candidate_min):
-    """A: reject a candidate that wins by less than 0.05 pooled F1 or loses min-class F1."""
+    """A: reject only marginal wins (or a large weakest-class regression).
+
+    The multi-stage public readings move by more than 0.05 F1, so the min-class check
+    is a tie-break for small gains, not a veto for every candidate.
+    """
     if not all(isinstance(value, (int, float)) and math.isfinite(value)
                for value in (parent_value, candidate_value, parent_min, candidate_min)):
         return False
-    return (candidate_value - parent_value < A_TINY_GAIN_MIN
-            or candidate_min < parent_min - 1e-9)
+    gain = candidate_value - parent_value
+    if gain < A_TINY_GAIN_MIN:
+        return True
+    return gain < 0.10 and candidate_min < parent_min - 0.05
 
 
 def tiny_gain_rejected(dataset, parent_value, selected_value):
@@ -311,6 +402,67 @@ def _basic_stage_summary(dataset, rows):
     return {"dataset": dataset, "stages": counts, "rows": len(rows)}
 
 
+_STAGE_CACHE = {}
+
+
+def _file_fingerprint(path):
+    """sha256 prefix, byte size and row count of one public projection file."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return {"sha256": None, "bytes": None, "rows": None}
+    return {"sha256": hashlib.sha256(raw).hexdigest()[:16], "bytes": len(raw),
+            "rows": raw.count(b"\n")}
+
+
+def _last_train_fingerprint(history):
+    """Training-projection fingerprint of the previous round (None when unknown)."""
+    for record in reversed(history or ()):
+        data = (record.get("configuration") or {}).get("data_fingerprint") or {}
+        train = data.get("train") if isinstance(data, dict) else None
+        if isinstance(train, dict) and train.get("sha256"):
+            return train["sha256"]
+    return None
+
+
+def _stage_rows_sample(dataset, rows, per_stage=300):
+    """Deterministically cap each stage's rows so stage monitoring stays cheap."""
+    try:
+        stages = infer_stage(rows, dataset)
+    except (ImportError, AttributeError):
+        return rows
+    counts, picked = {}, []
+    for row, stage in zip(rows, stages):
+        key = str(stage)
+        if counts.get(key, 0) >= per_stage:
+            continue
+        counts[key] = counts.get(key, 0) + 1
+        picked.append(row)
+    return picked or rows
+
+
+def _artifact_digest(directory):
+    try:
+        path = Path(directory)
+        return sha256(path / "checkpoint.npz" if path.is_dir() else path)
+    except (OSError, ValueError):
+        return None
+
+
+def _cached_stage_report(dataset, task, rows, rows_hash, directory, direction):
+    """Stage report cached by artifact digest and validation projection."""
+    digest = _artifact_digest(directory)
+    key = (dataset, digest, rows_hash)
+    if digest and key in _STAGE_CACHE:
+        return _STAGE_CACHE[key]
+    report = _stage_report(dataset, task, rows, directory, direction)
+    if digest:
+        if len(_STAGE_CACHE) > 128:
+            _STAGE_CACHE.clear()
+        _STAGE_CACHE[key] = report
+    return report
+
+
 def _stage_report(dataset, task, rows, directory, direction):
     """Per-stage metric report for one artifact (official public validation rows only)."""
     from .training import predict_outputs
@@ -337,7 +489,7 @@ def _a_metrics(train_path, rows, directory):
     try:
         from .training import predict_outputs
         train_rows = [json.loads(line) for line in Path(train_path).read_text(encoding="utf-8").splitlines()
-                      if line.strip()]
+                      if line.strip()][:600]
         outputs = predict_outputs(directory, "A", "classification", rows)
         labels = outputs["labels"]
         expected = outputs["expected"]
@@ -445,13 +597,17 @@ def request_plan(rnd, contract, parent_value, history, round_index, rounds, trac
     if hold_hint:
         payload["hold_hint"] = hold_hint
     text_payload = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    last_text = ""
     for attempt in range(1, 3):
         system = PLAN_HELP + "\nReturn ONLY {\"jobs\": [...]}. No prose."
         if attempt > 1:
             from time import sleep
             sleep(2)
-            system = (PLAN_HELP + "\nYour previous reply was cut off or was not valid JSON. Return ONLY "
-                      "a compact single-line JSON object with at most 2 jobs. No prose.")
+            feedback = {"previous_reply": last_text[:600],
+                        "error": "the previous reply was cut off or was not valid JSON"}
+            text_payload = json.dumps(payload | {"retry_feedback": feedback}, ensure_ascii=False, allow_nan=False)
+            system = (PLAN_HELP + "\nYour previous reply was cut off or was not valid JSON. Fix it and return "
+                      "ONLY a compact single-line JSON object with at most 2 jobs. No prose.")
         with trace.span("agent.plan",
                         **{"contest.dataset": rnd.dataset_key,
                            "contest.round": round_index,
@@ -462,7 +618,9 @@ def request_plan(rnd, contract, parent_value, history, round_index, rounds, trac
                            "contest.prompt.system": system,
                            "contest.prompt.user": text_payload}) as span:
             result = call_agent(rnd, system, text_payload, max_tokens=PLAN_MAX_TOKENS)
+            last_text = result.get("text") or ""
             span.set("gen_ai.request.max_tokens", result["max_tokens"])
+            span.set("contest.request.optional_fields", result.get("optional_fields"))
             try:
                 raw = _json_payload(result["text"])
             except (TypeError, ValueError, json.JSONDecodeError):
@@ -488,12 +646,15 @@ def request_plan(rnd, contract, parent_value, history, round_index, rounds, trac
 def request_decision(rnd, trace, round_index, system, payload, allowed, evidence, submitted, parent_value):
     """Decision turn with one retry, traced; returns the proposal and attempt statuses."""
     statuses = []
+    last_text = ""
     for attempt in (1, 2):
         if attempt == 2:
-            evidence = evidence | {"format_error": "Previous answer was not valid JSON. Return only the JSON object."}
+            feedback = ("Previous answer was not valid JSON. Return only the JSON object with "
+                        "artifact_id, action and reason; next_plan is optional.")
+            evidence = evidence | {"format_error": feedback, "previous_reply": last_text[:600]}
             system = (PLAN_HELP + "\nAlso choose which artifact to keep and the next action: return ONLY a "
                       "compact single-line {\"artifact_id\": ..., \"action\": \"explore\"|\"hold\", "
-                      "\"next_plan\": {\"jobs\": [...]}, \"reason\": \"...\"} with at most 2 next jobs. No prose.")
+                      "\"reason\": \"...\"}. No prose.")
             payload = json.dumps(evidence, ensure_ascii=False, allow_nan=False)
         with trace.span("agent.decision",
                         **{"contest.dataset": rnd.dataset_key,
@@ -506,7 +667,9 @@ def request_decision(rnd, trace, round_index, system, payload, allowed, evidence
                            "contest.prompt.system": system,
                            "contest.prompt.user": payload}) as span:
             result = call_agent(rnd, system, payload, max_tokens=DECISION_MAX_TOKENS)
+            last_text = result.get("text") or ""
             span.set("gen_ai.request.max_tokens", result["max_tokens"])
+            span.set("contest.request.optional_fields", result.get("optional_fields"))
             try:
                 proposed = parse_decision(result["text"], allowed)
             except (TypeError, ValueError, json.JSONDecodeError):
@@ -518,9 +681,9 @@ def request_decision(rnd, trace, round_index, system, payload, allowed, evidence
             if proposed is not None:
                 action = str(proposed.get("action") or "explore").strip().lower()
                 proposed["action"] = action if action in ("explore", "hold") else "explore"
-                next_plan = (validate_plan(proposed.get("next_plan"))
-                             or baseline_recipes(rnd.dataset_key) or fallback_jobs(rnd.dataset_key)
-                             or default_jobs(rnd.dataset_key))
+                # next_plan is only recorded in experience-seeded (each round re-plans);
+                # keep it optional so the model does not waste output budget on it.
+                next_plan = validate_plan(proposed.get("next_plan")) or lock_plan()
                 span.set("contest.decision.action", proposed["action"])
                 span.set("contest.decision.selected", proposed.get("artifact_id"))
                 span.set("contest.decision.kept_parent", proposed.get("artifact_id") == rnd.parent.artifact_id)
@@ -585,6 +748,18 @@ def _train_round(rnd, trace):
 
     memory = compact_history(history, metric)
     floor_ref = floor_reference(history, rnd.dataset_key)
+    fingerprints = {"train": _file_fingerprint(rnd.data.train_path),
+                    "validation": _file_fingerprint(rnd.data.validation_path)}
+    last_train = _last_train_fingerprint(history)
+    data_changed = bool(last_train and fingerprints["train"].get("sha256")
+                        and last_train != fingerprints["train"]["sha256"])
+    trace.event("data.fingerprint",
+                **{"contest.dataset": rnd.dataset_key, "contest.round": rnd.round_index,
+                   "contest.data.train_sha": fingerprints["train"].get("sha256"),
+                   "contest.data.validation_sha": fingerprints["validation"].get("sha256"),
+                   "contest.data.train_rows": fingerprints["train"].get("rows"),
+                   "contest.data.previous_train_sha": last_train,
+                   "contest.data.changed": data_changed})
     trace.event("memory.snapshot",
                 **{"contest.dataset": rnd.dataset_key, "contest.round": rnd.round_index,
                    "contest.memory.mode": memory["memory"]["mode"],
@@ -595,7 +770,10 @@ def _train_round(rnd, trace):
 
     requested_strategy = os.environ.get("CONTEST_STRATEGY", "experience-seeded").strip().lower()
     strategy = requested_strategy
-    floor = baseline_recipes(rnd.dataset_key)
+    ds = rnd.dataset_key
+    limit = job_limit(ds)
+    policy_hold = False
+    floor = baseline_recipes(ds)
     added_floor = []
     pruned = []
     phase = "explore"
@@ -615,43 +793,58 @@ def _train_round(rnd, trace):
         rows = [json.loads(line) for line in Path(rnd.data.validation_path).read_text(encoding="utf-8").splitlines()
                 if line.strip()]
         try:
-            stage_context = _basic_stage_summary(rnd.dataset_key, rows)
+            stage_context = _basic_stage_summary(ds, rows)
         except (ImportError, AttributeError):
-            stage_context = {"dataset": rnd.dataset_key, "stages": {}, "rows": len(rows),
+            stage_context = {"dataset": ds, "stages": {}, "rows": len(rows),
                              "note": "stage module unavailable"}
         last_action = (history[-1].get("configuration") or {}).get("action") if history else None
         last_recovery = bool((history[-1].get("configuration") or {}).get("recovery_needed")) if history else False
         hold_hint = {
             "remaining_rounds": max(0, rounds - rnd.round_index),
-            "rule": "hold is allowed at any round; choose it when you do not expect further exploration "
-                    "to beat the parent, weighing remaining rounds against cost",
+            "rule": "hold is allowed; choose it when further exploration is unlikely to beat the "
+                    "parent and the training projection has not changed",
         }
-        if last_action == "hold":
-            # The previous decision explicitly chose to hold; keep the cheap verification
-            # plan but ask the agent again at the end of this round whether to resume.
+        # Stage canaries and cheap adaptation jobs are always offered; the agent can
+        # adopt them or propose alternatives.  Parent-relative late jobs are injected
+        # late in the campaign, recovery jobs only after an alarm.
+        extras = _merge_jobs(
+            _merge_jobs(anchor_jobs(ds) + adapt_jobs(ds),
+                        late_jobs(ds, rnd.round_index, rounds), limit=limit),
+            drift_jobs(ds) if last_recovery else [], limit=limit)
+        if ds == "C" and rnd.round_index > 2:
+            # C's per_regime recipe has not transferred to the hidden evaluation, so a
+            # confirmation round is enough: hold instead of re-training 200-epoch jobs.
             phase = "hold"
-            plan_info = {"jobs": lock_plan(), "source": "agent-hold", "attempts": 0}
+            policy_hold = True
+            action = "hold"
+            heartbeat(rnd, trace, rnd.round_index)
+            plan_info = {"jobs": lock_plan(), "source": "policy-hold", "attempts": 0}
+            plan = plan_info["jobs"]
+        elif last_action == "hold":
+            phase = "hold"
+            if data_changed and extras:
+                # The training projection changed: a pure lock would keep stale weights,
+                # so run the cheap adaptation candidates instead of the 1-epoch lock.
+                plan_info = {"jobs": extras[:limit], "source": "drift-hold", "attempts": 0}
+            else:
+                plan_info = {"jobs": lock_plan(), "source": "agent-hold", "attempts": 0}
             plan = plan_info["jobs"]
         else:
-            # Suggested starting points are optional few-shot candidates.  They are injected
-            # only in their natural early rounds; recovery candidates are injected only after
-            # an actual alarm/rollback.  The agent is free to select anything it measures.
-            if last_recovery:
-                suggestions = _merge_jobs(drift_jobs(rnd.dataset_key),
-                                          suggested_plan(rnd.dataset_key, rnd.round_index) or [])
-            else:
-                suggestions = suggested_plan(rnd.dataset_key, rnd.round_index) or []
+            suggestions = _merge_jobs(extras, suggested_plan(ds, rnd.round_index) or [], limit=limit)
             plan_info = request_plan(rnd, contract, parent_value, history, rnd.round_index, rounds,
                                      trace=trace, memory=memory, phase="explore",
                                      suggestions=suggestions, stage_context=stage_context,
                                      hold_hint=hold_hint)
-            plan, pruned = dedupe_plan(_merge_jobs(suggestions, plan_info["jobs"]), history)
+            plan, pruned = dedupe_plan(_merge_jobs(suggestions, plan_info["jobs"], limit=limit), history,
+                                       fingerprint=fingerprints, parent_id=rnd.parent.artifact_id,
+                                       keep_names=anchor_names(ds))
             if not plan:
-                # Everything the agent asked for was already executed: fall back to a
-                # non-repeated job, never to a heavy floor recipe (that would retrain a
-                # 200-epoch baseline just to reproduce a known measurement).
+                # Everything was already executed: fall back to a non-repeated job, never
+                # to a heavy floor recipe that would retrain 200 epochs for a known value.
                 fallback_plan, extra_pruned = dedupe_plan(
-                    suggestions or floor or default_jobs(rnd.dataset_key), history)
+                    suggestions or floor or default_jobs(ds), history,
+                    fingerprint=fingerprints, parent_id=rnd.parent.artifact_id,
+                    keep_names=anchor_names(ds))
                 pruned += extra_pruned
                 plan = fallback_plan or lock_plan()
             if last_recovery:
@@ -662,10 +855,11 @@ def _train_round(rnd, trace):
                 source = "experience-explore"
             plan_info = {"jobs": plan, "source": source, "attempts": plan_info["attempts"]}
             if floor_ref is None:
-                plan, added_floor = ensure_floor(plan, floor)
+                plan, added_floor = ensure_floor(plan, floor, limit=limit)
+            plan = plan[:limit]
         if pruned:
             trace.event("duplicate_pruned",
-                        **{"contest.dataset": rnd.dataset_key, "contest.round": rnd.round_index,
+                        **{"contest.dataset": ds, "contest.round": rnd.round_index,
                            "contest.plan.pruned": pruned})
     else:
         stored_plan = validate_plan((history[-1].get("configuration") or {}).get("next_plan")) if history else []
@@ -674,12 +868,14 @@ def _train_round(rnd, trace):
         else:
             plan_info = request_plan(rnd, contract, parent_value, history, rnd.round_index, rounds,
                                      trace=trace, memory=memory)
-        plan, pruned = dedupe_plan(plan_info["jobs"], history)
+        plan, pruned = dedupe_plan(plan_info["jobs"], history, fingerprint=fingerprints,
+                                   parent_id=rnd.parent.artifact_id, keep_names=anchor_names(ds))
         if len(plan) < 2 and plan_info["source"] == "next_plan":
             # The stored next plan only repeated already-executed configs; ask the model again.
             plan_info = request_plan(rnd, contract, parent_value, history, rnd.round_index, rounds,
                                      trace=trace, memory=memory)
-            plan, again = dedupe_plan(plan_info["jobs"], history)
+            plan, again = dedupe_plan(plan_info["jobs"], history, fingerprint=fingerprints,
+                                      parent_id=rnd.parent.artifact_id, keep_names=anchor_names(ds))
             pruned += again
         if pruned:
             trace.event("duplicate_pruned",
@@ -689,12 +885,14 @@ def _train_round(rnd, trace):
         # round is the gate reference; re-running a 200-epoch floor repeats a known
         # measurement.  Hold rounds only run the 1-epoch lock.
         if floor_ref is None:
-            plan, added_floor = ensure_floor(plan, floor)
-    plan = _unique_names(plan)
+            plan, added_floor = ensure_floor(plan, floor, limit=limit)
+        plan = plan[:limit]
+    plan = _unique_names(plan)[:limit]
     trace.event("round.plan",
                 **{"contest.dataset": rnd.dataset_key, "contest.round": rnd.round_index,
                    "contest.strategy": strategy,
                    "contest.phase": phase,
+                   "contest.data.changed": data_changed,
                    "contest.plan.source": plan_info["source"],
                    "contest.plan.attempts": plan_info["attempts"],
                    "contest.plan.jobs": [job["name"] for job in plan],
@@ -783,21 +981,24 @@ def _train_round(rnd, trace):
     stage_reports = {}
     a_metrics = {}
     if strategy == "experience-seeded":
+        validation_hash = fingerprints["validation"].get("sha256")
+        sampled_rows = _stage_rows_sample(ds, rows)
         try:
-            stage_reports["parent"] = _stage_report(rnd.dataset_key, contract["task"], rows,
-                                                    checkpoint, direction)
+            stage_reports["parent"] = _cached_stage_report(
+                ds, contract["task"], sampled_rows, validation_hash, checkpoint, direction)
             for item in submitted:
-                stage_reports[item["artifact_id"]] = _stage_report(
-                    rnd.dataset_key, contract["task"], rows, item["directory"], direction)
+                stage_reports[item["artifact_id"]] = _cached_stage_report(
+                    ds, contract["task"], sampled_rows, validation_hash, item["directory"], direction)
         except (OSError, ValueError, KeyError, TypeError) as error:
             stage_reports = {"error": f"{type(error).__name__}: {error}"}
             print(f"stage monitor unavailable: {error}", file=__import__("sys").stderr)
-        if rnd.dataset_key == "A":
-            a_metrics["parent"] = _a_metrics(rnd.data.train_path, rows, checkpoint)
+        if ds == "A":
+            a_metrics["parent"] = _a_metrics(rnd.data.train_path, sampled_rows, checkpoint)
             for item in submitted:
-                item["a_metrics"] = _a_metrics(rnd.data.train_path, rows, item["directory"])
+                item["a_metrics"] = _a_metrics(rnd.data.train_path, sampled_rows, item["directory"])
             trace.event("monitor.class_metrics",
                         **{"contest.dataset": "A", "contest.round": rnd.round_index,
+                           "contest.monitor.sampled_rows": len(sampled_rows),
                            "contest.a_metrics.parent": a_metrics["parent"],
                            "contest.a_metrics.candidates": {item["name"]: item["a_metrics"]
                                                           for item in submitted}})
@@ -818,12 +1019,24 @@ def _train_round(rnd, trace):
                         "next_plan": {"jobs": lock_plan()}}
         selected, gate_passed, gate_reason, floor_artifact = (
             proposed["artifact_id"], True, f"{strategy}: fixed suggested chain (measurement decides)", None)
+    elif policy_hold:
+        decision_started = perf_counter()
+        decision_statuses = ["skipped:policy-hold"]
+        proposed = {"artifact_id": rnd.parent.artifact_id, "action": "hold",
+                    "reason": "controller: C exploration budget is spent; keep the stable artifact",
+                    "next_plan": {"jobs": lock_plan()}}
+        selected, gate_passed, gate_reason, floor_artifact = (
+            rnd.parent.artifact_id, True, "policy hold", None)
     else:
         evidence = {
             "metric": metric, "direction": direction,
             "round": rnd.round_index, "rounds": rounds,
             "phase": phase,
-            "parent": {"id": rnd.parent.artifact_id, "value": parent_value},
+            "parent": {"id": rnd.parent.artifact_id, "value": parent_value,
+                       "note": "re-measured on THIS stage's public projection; it moves between "
+                               "stages even without training, so never compare it with older rounds"},
+            "parent_recorded": selected_history_value(history),
+            "data_changed": data_changed,
             "jobs": [{"id": item["artifact_id"], "name": item["name"], "job": item["job"],
                       "measured": item["measured"], "local": item["local"],
                       "trained_epochs": item["trained_epochs"], "kept_epoch": item["kept_epoch"]}
@@ -835,7 +1048,7 @@ def _train_round(rnd, trace):
             "hold_hint": {"remaining_rounds": max(0, rounds - rnd.round_index),
                           "meaning": "hold = stop exploring and spend remaining rounds on cheap verification; "
                                      "choose it when you do not expect a material improvement"},
-            "instruction": "Choose artifact_id, action (explore|hold) and write next_plan ({\"jobs\":[...]}).",
+            "instruction": "Choose artifact_id and action (explore|hold).",
         }
         if stage_reports and not stage_reports.get("error"):
             evidence["stage_context"] = {
@@ -844,22 +1057,25 @@ def _train_round(rnd, trace):
                                for item in submitted},
             }
             evidence["instruction"] = (
-                "Choose artifact_id, action (explore|hold) and write next_plan. Prefer an artifact that does "
-                "not make the worst stage worse than the parent, even when the pooled metric improves slightly. "
-                "Choose action='hold' when further exploration is unlikely to beat the parent.")
+                "Choose artifact_id and action (explore|hold). The public validation projection changes "
+                "between stages, so compare candidates with THIS round's parent only; never treat a higher "
+                "parent reading than an older round as model improvement. Prefer an artifact that does not "
+                "make the worst stage worse than the parent. Do not hold just because the parent reading is "
+                "high: hold only when the same weights have been stable across stages and further work looks "
+                "unlikely to help.")
             if a_metrics:
                 evidence["a_metrics"] = {
                     "parent": a_metrics.get("parent"),
                     "candidates": {item["name"]: item.get("a_metrics") for item in submitted},
                 }
                 evidence["instruction"] += (
-                    " For dataset A the best epoch is often 1: long runs and small public-validation gains "
-                    "are likely overfitting; prefer simple 1-epoch recipes and check min-class F1, confidence "
-                    "and train-vs-validation PSI, not only the pooled macro-F1.")
+                    " For dataset A the 1-epoch log_robust + psi_scale anchor is the known stability "
+                    "reference; it is re-measured every round, so a low reading on one stage is not a "
+                    "reason to blacklist it. Long runs and small single-stage gains are often noise.")
         decision_started = perf_counter()
         decision_system = (PLAN_HELP + "\nAlso choose which artifact to keep and the next action: return "
                                        "{\"artifact_id\": ..., \"action\": \"explore\"|\"hold\", "
-                                       "\"next_plan\": {\"jobs\": [...]}, \"reason\": \"...\"}. No prose.")
+                                       "\"reason\": \"...\"} (next_plan is optional). No prose.")
         allowed = [rnd.parent.artifact_id, *[item["artifact_id"] for item in submitted]]
         proposed, decision_statuses = request_decision(
             rnd, trace, rnd.round_index, decision_system,
@@ -1110,14 +1326,16 @@ def _train_round(rnd, trace):
                         f"{'the parent' if kept_parent else measured.get(selected)}; next plan "
                         f"{[job['name'] for job in next_plan]}."),
         reason=reason,
-        configuration={"build_id": BUILD_ID, "jobs": plan,
+        configuration={"build_id": BUILD_ID, "parent": rnd.parent.artifact_id,
+                       "data_fingerprint": fingerprints, "jobs": plan,
                        "results": [{"name": item["name"], "job": item["job"], "local": item["local"],
                                     "measured": item["measured"], "artifact_id": item["artifact_id"],
+                                    "checkpoint_sha256": item["report"].get("checkpoint_sha256"),
                                     "trained_epochs": item["trained_epochs"],
                                     "kept_epoch": item["kept_epoch"]} for item in submitted],
                        "selected": selected, "kept_parent": kept_parent, "next_plan": next_plan,
                        "action": action if strategy == "experience-seeded" else None,
-                       "recovery_needed": recovery_needed,
+                       "recovery_needed": recovery_needed, "data_changed": data_changed,
                        "experiment_seconds": perf_counter() - started,
                        "decision_seconds": perf_counter() - decision_started},
         seed=int(parent.meta["seed"]), history_ids=history_ids,

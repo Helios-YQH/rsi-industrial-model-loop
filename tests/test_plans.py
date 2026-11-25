@@ -70,14 +70,48 @@ class PlanTest(unittest.TestCase):
     def test_ensure_floor_reserves_a_slot(self):
         plan = [{"name": f"j{index}", "epochs": 10 + index} for index in range(4)]
         floor = [{"name": "floor", "epochs": 5}]
-        merged, added = ensure_floor(plan, floor)
+        merged, added = ensure_floor(plan, floor, limit=2)
         self.assertEqual(len(merged), 2)  # the per-round candidate budget
         self.assertEqual(added[0]["name"], "floor")
         self.assertIn("floor", [job["name"] for job in merged])
         # A floor job already present is not duplicated.
-        merged_again, added_again = ensure_floor(merged, floor)
+        merged_again, added_again = ensure_floor(merged, floor, limit=2)
         self.assertEqual(added_again, [])
         self.assertEqual(len(merged_again), 2)
+        # The default limit is the global maximum.
+        bigger, _ = ensure_floor(plan, floor)
+        self.assertEqual(len(bigger), 4)
+
+    def test_dedupe_is_scoped_to_the_training_projection(self):
+        job = {"name": "a", "epochs": 10, "prep": "robust"}
+        history = [{"configuration": {
+            "data_fingerprint": {"train": {"sha256": "old"}},
+            "results": [{"job": job}]}}]
+        kept, dropped = dedupe_plan([job], history, fingerprint={"train": {"sha256": "new"}})
+        self.assertEqual([item["name"] for item in kept], ["a"])
+        self.assertEqual(dropped, [])
+        same, _ = dedupe_plan([job], history, fingerprint={"train": {"sha256": "old"}})
+        self.assertEqual(same, [])
+
+    def test_dedupe_parent_jobs_only_repeat_after_the_parent_changes(self):
+        job = {"name": "chain", "init": "parent", "epochs": 10}
+        fingerprint = {"train": {"sha256": "same"}}
+        history = [{"configuration": {
+            "parent": "parent-1", "data_fingerprint": fingerprint,
+            "results": [{"job": job}]}}]
+        kept, _ = dedupe_plan([job], history, fingerprint=fingerprint, parent_id="parent-2")
+        self.assertEqual([item["name"] for item in kept], ["chain"])
+        same, _ = dedupe_plan([job], history, fingerprint=fingerprint, parent_id="parent-1")
+        self.assertEqual(same, [])
+
+    def test_dedupe_keeps_named_canaries(self):
+        job = {"name": "canary", "epochs": 1}
+        history = [{"configuration": {
+            "data_fingerprint": {"train": {"sha256": "same"}},
+            "results": [{"job": job}]}}]
+        kept, _ = dedupe_plan([job], history, fingerprint={"train": {"sha256": "same"}},
+                              keep_names={"canary"})
+        self.assertEqual([item["name"] for item in kept], ["canary"])
 
     def test_trainer_executes_a_job(self):
         with tempfile.TemporaryDirectory() as temporary:

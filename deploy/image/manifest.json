@@ -1,19 +1,20 @@
 {
-    "tar":  "deploy/image/rsi-industrial-model-loop-20261125-v5.tar",
+    "tar":  "deploy/image/rsi-industrial-model-loop-20261125-v6.tar",
     "size_mb":  67.94,
-    "sha256":  "D1C9577D46E97641F4725678C32BF7F8FD103DC129D91162D99EE52C19793504",
+    "sha256":  "2019BB9986AF02698FAA539400E7858DF67D0C4DABD3B7DB4D362765AF3C71CE",
     "notes":  [
-                  "Build id 20261125-v5; every round records [build=20261125-v5] in the platform hypothesis/configuration for direct version confirmation.",
+                  "Build id 20261125-v6; every round records [build=20261125-v6] and configuration.build_id for direct version confirmation.",
                   "CONTEST_STRATEGY=experience-seeded; A/B/C official baseline checkpoints are inside the image.",
-                  "Resource efficiency: hold rounds run only the 1-epoch lock job (no floor retrain); each dataset's floor recipe is trained once and later reused by its measured value (gate.floor_reused).",
-                  "Per-round candidate budget is 2; plan/decision parsing retries once; compact memory capped at 16k chars.",
+                  "Model calls: enable_thinking=false and response_format=json_object are attempted first and retried without them if the provider rejects them; output budget uses the platform limit; JSON parsing tolerates thinking blocks/fences/prose and a decision may omit next_plan.",
+                  "Dedupe is scoped to (job, training-projection fingerprint, parent): the same recipe on a changed training projection or a changed parent is a new experiment.",
+                  "A keeps a stage canary (1-epoch log_robust + psi_scale anchor, re-measured every round) plus a 5-epoch low-LR parent fine-tune; B re-runs the huber chain late in the campaign; C holds after the confirmation rounds instead of repeating 200-epoch per_regime training.",
+                  "Data fingerprints (train/validation sha256, rows) are recorded every round; stage monitoring samples at most 300 rows per stage and caches reports by artifact digest and projection.",
+                  "Hold rounds run only the 1-epoch lock; each dataset's floor recipe is trained once and later reused by its measured value (gate.floor_reused).",
+                  "Per-dataset candidate budgets: A 4, B 3, C 2; plan/decision parsing retries once with feedback.",
                   "Official archives are read from _archive/vendor during the build (not stored in git).",
-                  "Default recipe A: log_robust + psi_scale (0.4/1.5/0.30).",
-                  "Default recipe B: self-contained robust + weight decay 0.4 + huber(0.8).",
-                  "Default recipe C: per_regime, 200 epochs, lr 2e-3, weight decay 0.01.",
-                  "Verified: image app/ hash matches the worktree; describe/import OK; one-round A from the image records build_id=20261125-v5."
+                  "Verified: image app/ hash matches the worktree; describe/import OK; one-round A records build_id=20261125-v6."
               ],
-    "image":  "rsi-industrial-model-loop:20261125-v5",
+    "image":  "rsi-industrial-model-loop:20261125-v6",
     "platform":  "linux/amd64",
-    "image_id":  "sha256:295f7d2bf3ee45957598aed692ff3b0449da5d820765b9061259bbdeb856233c"
+    "image_id":  "sha256:127656e11e3671d439ff83a9ae4f275ec957f11d209bb04ec7920c0b2d10d23b"
 }

@@ -93,11 +93,13 @@ spans = list(read_trace(run_dir / "trace.jsonl"))
 
 | name | 含义 | 关键 attributes |
 |---|---|---|
+| `data.fingerprint` | 当前阶段公开投影指纹（判断 train/val 是否变化） | `contest.data.train_sha`、`contest.data.validation_sha`、`contest.data.train_rows`、`contest.data.previous_train_sha`、`contest.data.changed` |
 | `monitor.stage` | 每个阶段的指标 | `contest.stage.id`、`contest.stage.kind`（batch/bearing/subset/regime）、`contest.stage.score`、`contest.stage.n`、`contest.monitor.mean`、`contest.monitor.worst`、`contest.monitor.std`、`contest.monitor.worst_stage` |
 | `drift.alarm` | 漂移告警 | `contest.drift.signal`（psi/confidence/entropy/worst_stage）、`contest.drift.value`、`contest.drift.threshold`、`contest.drift.alarm` |
 | `diagnose.attribution` | 漂移归因 | `contest.diagnose.kind`（covariate/label_mix/unknown）、`contest.diagnose.evidence` |
 | `recovery.action` | 恢复动作 | `contest.recovery.action`（replay/psi/regime/retrain/rollback/hold）、`contest.recovery.reason`、`contest.recovery.from_round` |
 | `deploy.check` | 上线判定 | `contest.deploy.candidate`、`contest.deploy.parent_value`、`contest.deploy.new_value`、`contest.deploy.margin`、`contest.deploy.passed`、`contest.deploy.decision`（deploy/rollback/hold） |
+| `gate.check` | 保留/门槛检查 | `contest.gate.passed`、`contest.gate.reason`、`contest.gate.parent`、`contest.gate.selected_before`、`contest.gate.selected_after`、`contest.gate.floor_measured`、`contest.gate.floor_reused` |
 | `rollback` | 回滚记录 | `contest.rollback.from`、`contest.rollback.to`、`contest.rollback.reason` |
 | `cost.summary` | 成本 | `contest.cost.labels`、`contest.cost.train_rows`、`contest.cost.tokens_input`、`contest.cost.tokens_output`、`contest.cost.wall_seconds` |
 | `stage.stream` | 模拟漂移流的阶段到达事件（仅内部开发） | `contest.stream.stage`、`contest.stream.rows`、`contest.stream.source`（`public` 或内部代理） |

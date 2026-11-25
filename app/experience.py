@@ -192,6 +192,24 @@ SUGGESTED_STARTING_POINTS = {
     ],
 }
 
+#: A anchor that is re-measured every stage (1-epoch recipe, cheap).  It is exempt from
+#: the dedupe prune: the same weights must be read on each stage's projection.
+ANCHOR_JOBS = {"A": [BASELINE_RECIPES["A"]]}
+
+#: Cheap drift adaptation: a short low-LR continuation from the current parent.  This is
+#: much cheaper than retraining and captures most of the next-stage gain under drift.
+ADAPT_JOBS = {
+    "A": [{"name": "adapt-a-ft", "init": "parent", "prep": "inherit", "epochs": 5, "lr": 0.001,
+           "lr_schedule": "constant", "patience": 0, "min_epochs": 5, "loss": "ce", "batch_size": 64}],
+}
+
+#: Late parent-relative chain jobs: they only pay off once the parent has improved.
+LATE_JOBS = {
+    "B": [{"name": "stage2-huber-chain-late", "init": "parent", "prep": "inherit", "epochs": 300,
+           "lr": 0.0025, "lr_schedule": "cosine", "weight_decay": 0.0, "patience": 0,
+           "min_epochs": 1, "loss": "huber", "huber_delta": 0.5, "seed": 3}],
+}
+
 #: Recovery candidates for drift-monitor rounds (internal development defaults).
 #: These are ordinary training jobs: the agent may pick or replace any of them.
 DRIFT_JOBS = {
@@ -207,9 +225,6 @@ DRIFT_JOBS = {
         {"name": "drift-b-huber-chain", "init": "parent", "prep": "inherit", "epochs": 300,
          "lr": 0.0025, "lr_schedule": "cosine", "weight_decay": 0.0, "patience": 0,
          "min_epochs": 1, "loss": "huber", "huber_delta": 0.5, "seed": 3},
-        {"name": "drift-b-robust-restart", "init": "baseline", "prep": "robust", "epochs": 200,
-         "lr": 0.003, "weight_decay": 0.4, "lr_schedule": "cosine", "patience": 40,
-         "min_epochs": 80, "adam_reset": True, "loss": "huber", "huber_delta": 0.8},
     ],
     "C": [
         {"name": "drift-c-per-regime", "init": "baseline", "prep": "per_regime", "epochs": 200,
@@ -220,6 +235,28 @@ DRIFT_JOBS = {
          "min_epochs": 10},
     ],
 }
+
+
+def anchor_jobs(dataset):
+    """Copies of the stage canary jobs for ``dataset`` (empty when there is no anchor)."""
+    return [json.loads(json.dumps(job)) for job in ANCHOR_JOBS.get(dataset, [])]
+
+
+def anchor_names(dataset):
+    """Names that must not be pruned by the plan dedupe (stage canaries)."""
+    return {job["name"] for job in ANCHOR_JOBS.get(dataset, [])}
+
+
+def adapt_jobs(dataset):
+    """Copies of the cheap parent fine-tuning jobs for ``dataset``."""
+    return [json.loads(json.dumps(job)) for job in ADAPT_JOBS.get(dataset, [])]
+
+
+def late_jobs(dataset, round_index, rounds):
+    """Parent-relative chain jobs injected late in the campaign."""
+    if round_index < max(2, rounds - 2):
+        return []
+    return [json.loads(json.dumps(job)) for job in LATE_JOBS.get(dataset, [])]
 
 
 def drift_jobs(dataset):

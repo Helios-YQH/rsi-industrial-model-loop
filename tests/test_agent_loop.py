@@ -2,8 +2,8 @@
 import json
 import unittest
 
-from app.contest_submission import (a_gate_rejected, floor_reference, gate_selection, parse_status,
-                                    plan_diff, tiny_gain_rejected)
+from app.contest_submission import (a_gate_rejected, floor_reference, gate_selection, parse_decision,
+                                    parse_status, plan_diff, tiny_gain_rejected, _json_payload)
 from app.experience import (SUGGESTED_STARTING_POINTS, baseline_recipes, suggested_plan,
                             experience_notes, fallback_jobs, lock_plan, submission_default)
 from app.plan import job_hash
@@ -140,10 +140,32 @@ class TinyGainGateTest(unittest.TestCase):
         self.assertTrue(a_gate_rejected(0.71403, 0.74017, 0.0, 0.0531))
         self.assertTrue(a_gate_rejected(0.71403, 0.74017, 0.10, 0.09))
         self.assertFalse(a_gate_rejected(0.71403, 0.7800, 0.10, 0.11))
+        # A large pooled win is not vetoed by a min-class dip (stage noise dominates).
+        self.assertFalse(a_gate_rejected(0.70, 0.90, 0.50, 0.20))
 
     def test_other_datasets_are_not_affected(self):
         self.assertFalse(tiny_gain_rejected("A", 0.7173, 0.7484))
         self.assertFalse(tiny_gain_rejected("B", 681.16, 252.115))
+
+
+class JsonPayloadTest(unittest.TestCase):
+    def test_parses_json_inside_thinking_and_prose(self):
+        text = ("<think>plotting</think> Here is the answer:\n"
+                "{\"jobs\": [{\"name\": \"x\", \"epochs\": 2}]}\nthanks")
+        self.assertEqual(_json_payload(text)["jobs"][0]["name"], "x")
+
+    def test_parses_fenced_json(self):
+        text = "```json\n{\"jobs\": [{\"name\": \"y\"}]}\n```"
+        self.assertEqual(_json_payload(text)["jobs"][0]["name"], "y")
+
+    def test_decision_salvages_missing_reason(self):
+        proposed = parse_decision('{"artifact_id": "model-abc"}', ["model-abc"])
+        self.assertEqual(proposed["artifact_id"], "model-abc")
+        self.assertTrue(proposed["reason"])
+
+    def test_decision_matches_a_contained_artifact_id(self):
+        proposed = parse_decision('{"artifact_id": "abc", "reason": "ok"}', ["model-abc"])
+        self.assertEqual(proposed["artifact_id"], "model-abc")
 
 
 class SubmissionDefaultsTest(unittest.TestCase):

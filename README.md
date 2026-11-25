@@ -32,7 +32,9 @@ python -m tools.render_dashboard --run _tmp/run-a --output _archive/dashboard/in
 
 **hold 是 agent 自己的选择**：由模型根据历史判断并写理由；trace 里能看到 `contest.decision.action` 和 `contest.plan.source=agent-hold`。恢复动作也是 explore 的一部分（`experience-recover`），不是单独阶段。
 
-**资源效率**：hold 轮只跑 1 epoch 的 inherit 占位，不重跑 baseline 配方；floor 只训练一次，后续轮次复用其测量值作门槛；每轮候选上限 2，解析失败只重试一次。trace 的 `contest.cost.*` 与 `gate.floor_reused` 记录这一行为。
+**资源效率**：hold 轮只跑 1 epoch 的 inherit 占位，不重跑 baseline 配方；floor 只训练一次，后续轮次复用其测量值作门槛；每轮候选上限按数据集（A 4 / B 3 / C 2），解析失败只重试一次。trace 的 `contest.cost.*` 与 `gate.floor_reused` 记录这一行为。
+
+**漂移与投影**：平台下发的 `/data/train.jsonl`、`/data/validation.jsonl` 是“当前阶段公开投影”，同一份 artifact 在不同阶段的公开读数会变（A 尤其明显）。系统每轮记录 train/val 指纹（sha256、行数），只做同轮比较；检测到 train 投影变化时，hold 自动切换为便宜的适配候选（A：psi anchor 1 epoch 重测 + 5 epoch parent fine-tune；B：后期复跑 huber 链）。计划去重按“配方 + 训练数据指纹 + parent”计算，同一配方在新数据/新父模型上是新实验。阶段监控按 stage 抽样（每 stage ≤300 行）并缓存，控制监控成本。
 
 **no-valley 指标**：导出 bundle 会计算 selected 分数历史、`valley`（相对 baseline 的最差偏离）、`worst_round`、`flat_rounds`，直接对应“最差阶段/恢复速度/稳定性”。
 
