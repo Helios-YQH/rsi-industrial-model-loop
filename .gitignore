@@ -1,0 +1,63 @@
+# 本地数据与解包副本（不入库；根目录 zip + tools.prepare_inputs 可重建）
+/data/
+/inputs/
+/results/**/work/
+
+# 本地计划与归档（不入库）
+/_local/
+
+# 本地临时产物
+/_tmp/
+/_probe/
+runs/
+/refs/
+
+# 环境与凭据
+/.venv/
+/.swanlab/
+/dist/
+/swanlog/
+node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# autonomous experiment artifacts
+/experiments/*/kept/
+/experiments/*/runs/
+/_tmp/lab/
+
+# final run working dirs (summaries are copied to results/final-qwen27b/summaries)
+/results/final-qwen27b/run-*/
+# second 27B campaign (floor + gate); only results/published/** is tracked
+/results/final-qwen27b-v2/
+/results/prior-first/
+/results/floor-baseline/
+
+# archived runs/experiments kept outside version control
+/_archive/
+
+# exported image tar (68MB)
+/deploy/image/*.tar
+
+/results/swanlab-import/index.jsonl
+/results/swanlab-import/experiments-offline.json
+
+# experiment records/data are kept outside git
+/results/
+/experiments/
+/analysis/
+/docs/internal/
+
+# local reference images / PDFs
+/*.pdf
+/*.jpg
+/*.jpeg
+/*.png
+
+/pip-*

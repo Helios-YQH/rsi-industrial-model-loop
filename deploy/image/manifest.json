@@ -1,0 +1,17 @@
+{
+    "tar":  "deploy/image/rsi-industrial-model-loop-20261125-v4.tar",
+    "size_mb":  67.9,
+    "sha256":  "4FF3300BF769648D83487DD2AA25A05C01222D36C72BA65016E6CC7941B08F8A",
+    "notes":  [
+                  "Build id 20261125-v4; every round records [build=...] in the platform hypothesis/configuration for direct version confirmation.",
+                  "CONTEST_STRATEGY=experience-seeded; A/B/C official baseline checkpoints are inside the image.",
+                  "Official archives are read from _archive/vendor during the build (not stored in git).",
+                  "Default recipe A: log_robust + psi_scale (0.4/1.5/0.30).",
+                  "Default recipe B: self-contained robust + weight decay 0.4 + huber(0.8).",
+                  "Default recipe C: per_regime, 200 epochs, lr 2e-3, weight decay 0.01.",
+                  "Verified: describe OK; one-round A from the image records build_id=20261125-v4 and experience-suggested jobs."
+              ],
+    "image":  "rsi-industrial-model-loop:20261125-v4",
+    "platform":  "linux/amd64",
+    "image_id":  "sha256:006b72034f040ba98d914a908e7f3d03078f76bca7509c77a64d3fa7c801d4ef"
+}

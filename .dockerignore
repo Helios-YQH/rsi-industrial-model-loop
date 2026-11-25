@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!app/
+!app/**
+!tools/
+!tools/prepare_inputs.py
+!_archive/
+!_archive/vendor/
+!_archive/vendor/*.zip
+!_archive/vendor/*.tar.gz
+**/__pycache__
+**/*.py[cod]
