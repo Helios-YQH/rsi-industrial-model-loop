@@ -19,8 +19,8 @@ import json
 from .plan import job_hash
 
 MAX_RECENT = 2
-MAX_ROWS = 8
-MAX_CHARS = 24000
+MAX_ROWS = 6
+MAX_CHARS = 16000
 KEY_PARAMS = ("prep", "init", "lr", "epochs", "loss", "huber_delta", "weight_decay",
               "noise_sigma", "scale_jitter", "batch_size", "seed", "psi_scale")
 

@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from app.contest_submission import (a_gate_rejected, gate_selection, parse_status,
+from app.contest_submission import (a_gate_rejected, floor_reference, gate_selection, parse_status,
                                     plan_diff, tiny_gain_rejected)
 from app.experience import (SUGGESTED_STARTING_POINTS, baseline_recipes, suggested_plan,
                             experience_notes, fallback_jobs, lock_plan, submission_default)
@@ -51,9 +51,11 @@ class PlanDiffTest(unittest.TestCase):
 
 class GateTest(unittest.TestCase):
     def test_keeps_candidate_that_beats_parent(self):
+        floor_job = {"name": "floor", "epochs": 5}
         selected, passed, reason, floor = gate_selection(
-            "best", [submitted("best", 0.75), submitted("floor", 0.70)], "parent", 0.74,
-            [{"name": "floor"}], "higher")
+            "best", [submitted("best", 0.75, {"name": "best", "epochs": 9}),
+                     submitted("floor", 0.70, floor_job)], "parent", 0.74,
+            [floor_job], "higher")
         self.assertEqual(selected, "best")
         self.assertTrue(passed)
         self.assertIsNone(reason)
@@ -67,13 +69,33 @@ class GateTest(unittest.TestCase):
         self.assertIn("parent", reason)
 
     def test_reverts_to_floor_when_candidate_is_worse_than_floor(self):
-        floor_job = {"name": "floor"}
+        floor_job = {"name": "floor", "epochs": 5}
         selected, passed, reason, floor = gate_selection(
-            "weak", [submitted("weak", 0.705), submitted("floor", 0.72, floor_job)],
+            "weak", [submitted("weak", 0.705, {"name": "weak", "epochs": 9}),
+                     submitted("floor", 0.72, floor_job)],
             "parent", 0.70, [floor_job], "higher")
         self.assertEqual(selected, "floor")
         self.assertFalse(passed)
         self.assertIn("floor", reason)
+
+    def test_floor_value_from_history_is_reused(self):
+        # The floor is trained once; later rounds pass its measured value directly.
+        selected, passed, reason, floor = gate_selection(
+            "weak", [submitted("weak", 0.705, {"name": "weak", "epochs": 9})],
+            "parent", 0.70, [{"name": "floor", "epochs": 5}], "higher", floor_value=0.72)
+        self.assertEqual(selected, "parent")
+        self.assertFalse(passed)
+        self.assertIn("floor", reason)
+        self.assertIsNone(floor)
+
+    def test_floor_reference_finds_the_measured_floor_artifact(self):
+        job = baseline_recipes("A")[0]
+        history = [{"configuration": {"results": [
+            {"job": job, "measured": 0.7173, "artifact_id": "model-floor-1"}]}}]
+        reference = floor_reference(history, "A")
+        self.assertEqual(reference["artifact_id"], "model-floor-1")
+        self.assertAlmostEqual(reference["measured"], 0.7173)
+        self.assertIsNone(floor_reference(history, "B"))
 
     def test_rmse_direction(self):
         selected, passed, _, _ = gate_selection(

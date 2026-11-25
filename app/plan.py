@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 
-MAX_JOBS = 4
+MAX_JOBS = 2
 ALLOWED_PREP = ("inherit", "official", "robust", "per_sample", "per_sensor", "log_robust", "sqrt_robust", "power25_robust", "per_regime")
 ALLOWED_INIT = ("parent", "baseline")
 ALLOWED_SCHEDULE = ("constant", "cosine")

@@ -71,13 +71,13 @@ class PlanTest(unittest.TestCase):
         plan = [{"name": f"j{index}", "epochs": 10 + index} for index in range(4)]
         floor = [{"name": "floor", "epochs": 5}]
         merged, added = ensure_floor(plan, floor)
-        self.assertEqual(len(merged), 4)
+        self.assertEqual(len(merged), 2)  # the per-round candidate budget
         self.assertEqual(added[0]["name"], "floor")
         self.assertIn("floor", [job["name"] for job in merged])
         # A floor job already present is not duplicated.
         merged_again, added_again = ensure_floor(merged, floor)
         self.assertEqual(added_again, [])
-        self.assertEqual(len(merged_again), 4)
+        self.assertEqual(len(merged_again), 2)
 
     def test_trainer_executes_a_job(self):
         with tempfile.TemporaryDirectory() as temporary:

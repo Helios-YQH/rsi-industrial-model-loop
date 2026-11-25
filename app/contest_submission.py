@@ -43,7 +43,7 @@ DECISION_MAX_TOKENS = 2048
 MODEL_TIMEOUT = int(os.environ.get("CONTEST_MODEL_TIMEOUT", "600"))
 
 PLAN_HELP = """You are the controller of an industrial model. Each round you write the training plan
-for the NEXT round as JSON. A plan is {"jobs": [job, ...]} with at most 4 jobs. A job is:
+for the NEXT round as JSON. A plan is {"jobs": [job, ...]} with at most 2 jobs. A job is:
   {"name": "short-id", "init": "parent"|"baseline",
    "epochs": 1..300, "lr": 0.00001..0.1,
    "weight_decay": 0..1, "ema": 0..0.999,
@@ -149,21 +149,45 @@ def worse_than(value, reference, direction):
     return value < reference if direction == "higher" else value > reference
 
 
-def gate_selection(selected, submitted, parent_id, parent_value, floor, direction):
+def gate_selection(selected, submitted, parent_id, parent_value, floor, direction, floor_value=None):
     """Host-side hard gate: never keep a candidate worse than the parent or the floor job.
 
+    The floor recipe is trained once per campaign.  Later rounds pass its measured value as
+    ``floor_value`` instead of re-training the (often 200-epoch) floor job; the candidate
+    list only contains a floor artifact when this round happened to train it.
     Returns ``(selected, passed, reason, floor_artifact)``.
     """
     selected_candidate = next((item for item in submitted if item["artifact_id"] == selected), None)
-    floor_artifact = next((item for item in submitted if floor and item["job"] == floor[0]), None)
+    floor_artifact = None
+    if floor:
+        fingerprint = job_hash(floor[0])
+        floor_artifact = next((item for item in submitted
+                               if item.get("job") and job_hash(item["job"]) == fingerprint), None)
+    reference = floor_artifact["measured"] if floor_artifact is not None else floor_value
     passed, reason = True, None
     if selected_candidate is not None and worse_than(selected_candidate["measured"], parent_value, direction):
         passed, reason, selected = False, "selected candidate is worse than the parent", parent_id
-    elif (selected_candidate is not None and floor_artifact is not None
-          and worse_than(selected_candidate["measured"], floor_artifact["measured"], direction)):
+    elif (selected_candidate is not None and isinstance(reference, (int, float))
+          and worse_than(selected_candidate["measured"], reference, direction)):
         passed, reason = False, "selected candidate is worse than the floor job"
-        selected = floor_artifact["artifact_id"]
+        selected = floor_artifact["artifact_id"] if floor_artifact is not None else parent_id
     return selected, passed, reason, floor_artifact
+
+
+def floor_reference(history, dataset):
+    """Measured floor artifact from an earlier round, so the floor is trained only once."""
+    floor = baseline_recipes(dataset)
+    if not floor:
+        return None
+    fingerprint = job_hash(floor[0])
+    for record in reversed(history or ()):
+        for item in ((record.get("configuration") or {}).get("results") or ()):
+            job = item.get("job") or {}
+            if job and job_hash(job) == fingerprint and isinstance(item.get("measured"), (int, float)):
+                return {"artifact_id": item.get("artifact_id"),
+                        "measured": float(item["measured"]),
+                        "name": item.get("name")}
+    return None
 
 
 TINY_GAIN_MIN = {"C": 0.3}
@@ -252,7 +276,7 @@ def heartbeat(rnd, trace, round_index):
     return result
 
 
-def _merge_jobs(primary, secondary, limit=4):
+def _merge_jobs(primary, secondary, limit=2):
     """Keep ``primary`` first, append unique jobs from ``secondary`` (by config hash)."""
     seen, merged = set(), []
     for job in [*(primary or []), *(secondary or [])]:
@@ -421,7 +445,7 @@ def request_plan(rnd, contract, parent_value, history, round_index, rounds, trac
     if hold_hint:
         payload["hold_hint"] = hold_hint
     text_payload = json.dumps(payload, ensure_ascii=False, allow_nan=False)
-    for attempt in range(1, 4):
+    for attempt in range(1, 3):
         system = PLAN_HELP + "\nReturn ONLY {\"jobs\": [...]}. No prose."
         if attempt > 1:
             from time import sleep
@@ -455,10 +479,10 @@ def request_plan(rnd, contract, parent_value, history, round_index, rounds, trac
     fallback = baseline_recipes(rnd.dataset_key) or fallback_jobs(rnd.dataset_key) or default_jobs(rnd.dataset_key)
     trace.event("plan.fallback",
                 **{"contest.dataset": rnd.dataset_key, "contest.round": round_index,
-                   "contest.plan.attempts": 3, "contest.plan.fallback": "floor",
+                   "contest.plan.attempts": 2, "contest.plan.fallback": "floor",
                    "contest.plan.fallback_jobs": [job["name"] for job in fallback],
-                   "contest.plan.fallback_reason": "model output unusable after 3 attempts"})
-    return {"jobs": fallback, "source": "floor", "attempts": 3}
+                   "contest.plan.fallback_reason": "model output unusable after 2 attempts"})
+    return {"jobs": fallback, "source": "floor", "attempts": 2}
 
 
 def request_decision(rnd, trace, round_index, system, payload, allowed, evidence, submitted, parent_value):
@@ -560,6 +584,7 @@ def _train_round(rnd, trace):
         parent_value = float(predict_scores(checkpoint, rnd.dataset_key, contract["task"], rows)[metric])
 
     memory = compact_history(history, metric)
+    floor_ref = floor_reference(history, rnd.dataset_key)
     trace.event("memory.snapshot",
                 **{"contest.dataset": rnd.dataset_key, "contest.round": rnd.round_index,
                    "contest.memory.mode": memory["memory"]["mode"],
@@ -605,7 +630,7 @@ def _train_round(rnd, trace):
             # The previous decision explicitly chose to hold; keep the cheap verification
             # plan but ask the agent again at the end of this round whether to resume.
             phase = "hold"
-            plan_info = {"jobs": _merge_jobs(lock_plan(), floor), "source": "agent-hold", "attempts": 0}
+            plan_info = {"jobs": lock_plan(), "source": "agent-hold", "attempts": 0}
             plan = plan_info["jobs"]
         else:
             # Suggested starting points are optional few-shot candidates.  They are injected
@@ -622,7 +647,13 @@ def _train_round(rnd, trace):
                                      hold_hint=hold_hint)
             plan, pruned = dedupe_plan(_merge_jobs(suggestions, plan_info["jobs"]), history)
             if not plan:
-                plan = suggestions or floor or default_jobs(rnd.dataset_key)
+                # Everything the agent asked for was already executed: fall back to a
+                # non-repeated job, never to a heavy floor recipe (that would retrain a
+                # 200-epoch baseline just to reproduce a known measurement).
+                fallback_plan, extra_pruned = dedupe_plan(
+                    suggestions or floor or default_jobs(rnd.dataset_key), history)
+                pruned += extra_pruned
+                plan = fallback_plan or lock_plan()
             if last_recovery:
                 source = "experience-recover"
             elif suggestions:
@@ -630,7 +661,7 @@ def _train_round(rnd, trace):
             else:
                 source = "experience-explore"
             plan_info = {"jobs": plan, "source": source, "attempts": plan_info["attempts"]}
-            if rnd.round_index % 3 == 0:
+            if floor_ref is None:
                 plan, added_floor = ensure_floor(plan, floor)
         if pruned:
             trace.event("duplicate_pruned",
@@ -654,12 +685,10 @@ def _train_round(rnd, trace):
             trace.event("duplicate_pruned",
                         **{"contest.dataset": rnd.dataset_key, "contest.round": rnd.round_index,
                            "contest.plan.pruned": pruned})
-        # Floor schedule: first round, every third round, and whenever the plan is not
-        # agent-authored (fallback / pruned to almost nothing).  Re-running a 200-epoch
-        # floor every round only repeats a deterministic measurement.
-        floor_round = (rnd.round_index == 1 or rnd.round_index % 3 == 0
-                       or plan_info["source"] not in ("agent", "next_plan") or len(plan) < 2)
-        if floor_round:
+        # The floor is trained once and then reused: its measured value from an earlier
+        # round is the gate reference; re-running a 200-epoch floor repeats a known
+        # measurement.  Hold rounds only run the 1-epoch lock.
+        if floor_ref is None:
             plan, added_floor = ensure_floor(plan, floor)
     plan = _unique_names(plan)
     trace.event("round.plan",
@@ -840,7 +869,8 @@ def _train_round(rnd, trace):
         selected = proposed["artifact_id"]
         # Host-side hard gate: never keep an artifact that measures worse than the parent or the floor job.
         selected, gate_passed, gate_reason, floor_artifact = gate_selection(
-            selected, submitted, rnd.parent.artifact_id, parent_value, floor, direction)
+            selected, submitted, rnd.parent.artifact_id, parent_value, floor, direction,
+            floor_ref["measured"] if floor_ref else None)
     if (strategy == "experience-seeded" and selected != rnd.parent.artifact_id):
         selected_item = next((item for item in submitted if item["artifact_id"] == selected), None)
         if selected_item is not None and tiny_gain_rejected(
@@ -898,41 +928,48 @@ def _train_round(rnd, trace):
                                "contest.a_gate.pooled_gain": gain,
                                "contest.a_gate.gain_threshold": A_TINY_GAIN_MIN,
                                "contest.gate.selected_after": selected})
+    floor_measured = (floor_artifact["measured"] if floor_artifact is not None
+                      else (floor_ref["measured"] if floor_ref else None))
     if strategy == "experience-seeded" and (phase == "hold" or plan_info["source"] == "agent-hold"
-                                            or rnd.round_index == rounds) and submitted and floor:
+                                            or rnd.round_index == rounds) and submitted and floor_measured is not None:
         # Safety floor: complex recipes often win public validation while losing drift
         # robustness.  Keep the measured baseline recipe unless the exploration wins by a
-        # pre-registered margin (A: +0.05 F1; B: 3% RMSE; C: 2% RMSE).
-        floor_item = next((item for item in submitted if item["name"] == floor[0]["name"]), None)
+        # pre-registered margin (A: +0.05 F1; B: 3% RMSE; C: 2% RMSE).  The floor itself is
+        # only re-deployed when it was trained in this round; otherwise its earlier
+        # measurement is a reference and the parent is kept.
+        fingerprint = job_hash(floor[0]) if floor else None
+        floor_item = next((item for item in submitted if item.get("job")
+                           and job_hash(item["job"]) == fingerprint), None) if fingerprint else None
         selected_value = next((item["measured"] for item in submitted
                                if item["artifact_id"] == selected), None)
         if selected_value is None and selected == rnd.parent.artifact_id:
             selected_value = parent_value
         if floor_item is not None and selected != floor_item["artifact_id"] and selected_value is not None:
-            floor_value = floor_item["measured"]
+            floor_item_value = floor_item["measured"]
             if direction == "higher":
-                better = selected_value > floor_value + 0.05
+                better = selected_value > floor_item_value + 0.05
             elif rnd.dataset_key == "A":
-                better = selected_value > floor_value + 0.05
+                better = selected_value > floor_item_value + 0.05
             else:
                 # B/C: keep a genuine improvement; only fall back to the baseline recipe
                 # when the exploration is not better than it at all.
-                better = selected_value < floor_value
+                better = selected_value < floor_item_value
             if not better:
                 selected = floor_item["artifact_id"]
                 gate_passed, gate_reason = True, (
                     f"safety floor: exploration improvement below threshold "
-                    f"(floor={floor_value:.6g}, selected={selected_value:.6g})")
+                    f"(floor={floor_item_value:.6g}, selected={selected_value:.6g})")
                 trace.event("gate.floor_safety",
                             **{"contest.dataset": rnd.dataset_key, "contest.round": rnd.round_index,
-                               "contest.gate.floor_measured": floor_value,
+                               "contest.gate.floor_measured": floor_item_value,
                                "contest.gate.selected_before": selected_value,
                                "contest.gate.selected_after": floor_item["artifact_id"]})
     trace.event("gate.check",
                 **{"contest.dataset": rnd.dataset_key, "contest.round": rnd.round_index,
                    "contest.gate.passed": gate_passed, "contest.gate.reason": gate_reason,
-                   "contest.gate.floor_present": floor_artifact is not None,
-                   "contest.gate.floor_measured": floor_artifact["measured"] if floor_artifact else None,
+                   "contest.gate.floor_present": floor_artifact is not None or floor_ref is not None,
+                   "contest.gate.floor_measured": floor_measured,
+                   "contest.gate.floor_reused": floor_artifact is None and floor_ref is not None,
                    "contest.gate.parent": parent_value,
                    "contest.gate.selected_before": proposed["artifact_id"],
                    "contest.gate.selected_after": selected})
@@ -1030,7 +1067,8 @@ def _train_round(rnd, trace):
 
     kept_parent = selected == rnd.parent.artifact_id
     if strategy == "experience-seeded" and action == "hold":
-        next_plan = _merge_jobs(lock_plan(), baseline_recipes(rnd.dataset_key))
+        # Hold costs one 1-epoch continuation; the floor is never retrained for it.
+        next_plan = lock_plan()
     else:
         next_plan = validate_plan(proposed.get("next_plan")) or baseline_recipes(rnd.dataset_key) \
             or fallback_jobs(rnd.dataset_key) or default_jobs(rnd.dataset_key)

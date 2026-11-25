@@ -32,6 +32,8 @@ python -m tools.render_dashboard --run _tmp/run-a --output _archive/dashboard/in
 
 **hold 是 agent 自己的选择**：由模型根据历史判断并写理由；trace 里能看到 `contest.decision.action` 和 `contest.plan.source=agent-hold`。恢复动作也是 explore 的一部分（`experience-recover`），不是单独阶段。
 
+**资源效率**：hold 轮只跑 1 epoch 的 inherit 占位，不重跑 baseline 配方；floor 只训练一次，后续轮次复用其测量值作门槛；每轮候选上限 2，解析失败只重试一次。trace 的 `contest.cost.*` 与 `gate.floor_reused` 记录这一行为。
+
 **no-valley 指标**：导出 bundle 会计算 selected 分数历史、`valley`（相对 baseline 的最差偏离）、`worst_round`、`flat_rounds`，直接对应“最差阶段/恢复速度/稳定性”。
 
 ## 可观测性
