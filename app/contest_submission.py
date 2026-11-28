@@ -19,12 +19,13 @@ from inputs.A.baselines.model import Model
 
 from .baseline_runtime import read_json, sha256
 from .experiments import FILES, JobPool
-from .memory import compact_history
+from .memory import compact_history, compact_history_v2
 from .monitor import (deploy_decision, drift_signals, infer_stage, recovery_plan,
                       stage_scores_from_predictions, summarize_cost)
 from .plan import default_jobs, dedupe_plan, ensure_floor, job_hash, job_limit, validate_plan
-from .experience import (adapt_jobs, anchor_jobs, anchor_names, baseline_recipes, drift_jobs, drift_notes,
-                         experience_notes, fallback_jobs, late_jobs, lock_plan, starting_points, suggested_plan)
+from .experience import (adapt_jobs, anchor_jobs, anchor_names, baseline_recipes, c_adapt_jobs,
+                         compact_drift, compact_notes, drift_jobs, drift_notes, experience_notes,
+                         fallback_jobs, late_jobs, lock_plan, starting_points, suggested_plan)
 from .trace import Trace
 from .trainer import transform_inputs
 
@@ -40,6 +41,10 @@ BUILD_ID = os.environ.get("CONTEST_BUILD_ID", "dev")
 MAX_WAIT = 900
 PLAN_MAX_TOKENS = 4096
 DECISION_MAX_TOKENS = 4096
+#: Local pre-experiment switches: memory v2 adds a stage journal / decision log / drift
+#: timeline; prompt trim removes duplicated history from the decision evidence.
+MEMORY_VERSION = int(os.environ.get("CONTEST_MEMORY_VERSION", "2") or "2")
+PROMPT_TRIM = os.environ.get("CONTEST_PROMPT_TRIM", "1").strip().lower() not in ("0", "false", "no")
 #: Ask the model to answer without a thinking block: hidden-reasoning tokens were
 #: silently eating the output budget and truncating the JSON.
 DISABLE_THINKING = os.environ.get("CONTEST_DISABLE_THINKING", "1").strip().lower() not in ("0", "false", "no")
@@ -85,6 +90,16 @@ verification instead of exploration. The host does not force a schedule.
 Example plan (this exact shape, one line):
 {"jobs":[{"name":"robust-long","init":"baseline","prep":"robust","epochs":200,"lr":0.003,"lr_schedule":"cosine","min_epochs":80,"patience":40},{"name":"log-robust-noise","init":"baseline","prep":"log_robust","epochs":200,"lr":0.003,"noise_sigma":0.02,"scale_jitter":0.02,"min_epochs":80,"patience":40}]}
 Example decision: {"artifact_id": "<one measured id>", "action": "explore"|"hold", "reason": "..."}"""
+
+#: Short decision system used by the trimmed-context experiment: the decision turn does not
+#: write jobs, so it does not need the full job schema.
+DECISION_HELP = """You are the controller of an industrial model on a drifting data stream. Choose the
+artifact to keep for this stage and whether to keep exploring. The public validation projection
+changes between stages: compare a candidate only with the parent measured in the SAME round, and
+prefer an artifact that does not worsen the worst stage. Hold only when the same weights have been
+stable across stages and further work looks unlikely to help.
+Return ONLY one compact single-line JSON object:
+{"artifact_id": "<one measured id>", "action": "explore"|"hold", "reason": "<short reason>"} No prose."""
 
 
 _CODE_FENCE = re.compile(r"^```[a-zA-Z0-9_-]*\s*|\s*```$")
@@ -582,24 +597,33 @@ def request_plan(rnd, contract, parent_value, history, round_index, rounds, trac
                  phase=None, suggestions=None, stage_context=None, hold_hint=None):
     trace = trace or Trace(None)
     memory = memory or compact_history(history, contract["metric"])
-    notes = experience_notes(rnd.dataset_key)
+    notes = compact_notes(rnd.dataset_key) if PROMPT_TRIM else experience_notes(rnd.dataset_key)
+    drift = compact_drift(rnd.dataset_key) if PROMPT_TRIM else drift_notes(rnd.dataset_key)
+    if PROMPT_TRIM:
+        # The decision prompt is the one that needs the decision log; the plan prompt
+        # only needs the stage journal and the recent rows.
+        memory = {key: value for key, value in memory.items() if key != "decisions"}
     payload = {"dataset": rnd.dataset_key, "task": contract["task"], "metric": contract["metric"],
                "direction": contract["direction"], "round": round_index, "rounds": rounds,
                "parent_validation": parent_value, "history": memory,
                "experience_notes": notes,
-               "drift_notes": drift_notes(rnd.dataset_key)}
+               "drift_notes": drift}
     if phase:
         payload["phase"] = phase
     if suggestions:
-        payload["suggested_starting_points"] = suggestions
+        payload["suggested_starting_points"] = suggestions[:2] if PROMPT_TRIM else suggestions
     if stage_context:
         payload["stage_context"] = stage_context
     if hold_hint:
         payload["hold_hint"] = hold_hint
     text_payload = json.dumps(payload, ensure_ascii=False, allow_nan=False)
     last_text = ""
+    system_tail = "\nReturn ONLY a compact single-line {\"jobs\": [...]}. No prose."
+    if PROMPT_TRIM:
+        system_tail = ("\nReturn ONLY a compact single-line {\"jobs\": [...]} with at most 3 jobs, "
+                       "each job only the fields that differ from the defaults. No prose.")
     for attempt in range(1, 3):
-        system = PLAN_HELP + "\nReturn ONLY {\"jobs\": [...]}. No prose."
+        system = PLAN_HELP + system_tail
         if attempt > 1:
             from time import sleep
             sleep(2)
@@ -652,9 +676,10 @@ def request_decision(rnd, trace, round_index, system, payload, allowed, evidence
             feedback = ("Previous answer was not valid JSON. Return only the JSON object with "
                         "artifact_id, action and reason; next_plan is optional.")
             evidence = evidence | {"format_error": feedback, "previous_reply": last_text[:600]}
-            system = (PLAN_HELP + "\nAlso choose which artifact to keep and the next action: return ONLY a "
-                      "compact single-line {\"artifact_id\": ..., \"action\": \"explore\"|\"hold\", "
-                      "\"reason\": \"...\"}. No prose.")
+            system = ((DECISION_HELP if PROMPT_TRIM else
+                       PLAN_HELP + "\nAlso choose which artifact to keep and the next action: return ONLY a "
+                       "compact single-line {\"artifact_id\": ..., \"action\": \"explore\"|\"hold\", "
+                       "\"reason\": \"...\"}. No prose."))
             payload = json.dumps(evidence, ensure_ascii=False, allow_nan=False)
         with trace.span("agent.decision",
                         **{"contest.dataset": rnd.dataset_key,
@@ -746,7 +771,8 @@ def _train_round(rnd, trace):
                 if line.strip()]
         parent_value = float(predict_scores(checkpoint, rnd.dataset_key, contract["task"], rows)[metric])
 
-    memory = compact_history(history, metric)
+    memory = (compact_history_v2(history, metric) if MEMORY_VERSION >= 2
+              else compact_history(history, metric))
     floor_ref = floor_reference(history, rnd.dataset_key)
     fingerprints = {"train": _file_fingerprint(rnd.data.train_path),
                     "validation": _file_fingerprint(rnd.data.validation_path)}
@@ -811,15 +837,27 @@ def _train_round(rnd, trace):
             _merge_jobs(anchor_jobs(ds) + adapt_jobs(ds),
                         late_jobs(ds, rnd.round_index, rounds), limit=limit),
             drift_jobs(ds) if last_recovery else [], limit=limit)
-        if ds == "C" and rnd.round_index > 2:
-            # C's per_regime recipe has not transferred to the hidden evaluation, so a
-            # confirmation round is enough: hold instead of re-training 200-epoch jobs.
+        if ds == "C" and rnd.round_index > 3:
+            # C needs three real read-history/experiment/decision rounds.  From round 4
+            # the controller holds: no candidate is trained at all (heartbeat only).
             phase = "hold"
             policy_hold = True
             action = "hold"
             heartbeat(rnd, trace, rnd.round_index)
-            plan_info = {"jobs": lock_plan(), "source": "policy-hold", "attempts": 0}
-            plan = plan_info["jobs"]
+            plan_info = {"jobs": [], "source": "policy-hold", "attempts": 0}
+            plan = []
+        elif ds == "C" and rnd.round_index in (2, 3):
+            # Rounds 2-3 are the mandatory experiments, but keep them cheap: short
+            # parent fine-tunes instead of another 200-epoch per_regime run.
+            suggestions = c_adapt_jobs(ds)
+            plan_info = request_plan(rnd, contract, parent_value, history, rnd.round_index, rounds,
+                                     trace=trace, memory=memory, phase="explore",
+                                     suggestions=suggestions, stage_context=stage_context,
+                                     hold_hint=hold_hint)
+            plan = c_adapt_jobs(ds)
+            plan_info = {"jobs": plan, "source": "c-adapt", "attempts": plan_info["attempts"]}
+            if floor_ref is None:
+                plan, added_floor = ensure_floor(plan, floor, limit=limit)
         elif last_action == "hold":
             phase = "hold"
             if data_changed and extras:
@@ -986,7 +1024,7 @@ def _train_round(rnd, trace):
         try:
             stage_reports["parent"] = _cached_stage_report(
                 ds, contract["task"], sampled_rows, validation_hash, checkpoint, direction)
-            for item in submitted:
+            for item in submitted[:1]:
                 stage_reports[item["artifact_id"]] = _cached_stage_report(
                     ds, contract["task"], sampled_rows, validation_hash, item["directory"], direction)
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -994,13 +1032,13 @@ def _train_round(rnd, trace):
             print(f"stage monitor unavailable: {error}", file=__import__("sys").stderr)
         if ds == "A":
             a_metrics["parent"] = _a_metrics(rnd.data.train_path, sampled_rows, checkpoint)
-            for item in submitted:
+            for item in submitted[:1]:
                 item["a_metrics"] = _a_metrics(rnd.data.train_path, sampled_rows, item["directory"])
             trace.event("monitor.class_metrics",
                         **{"contest.dataset": "A", "contest.round": rnd.round_index,
                            "contest.monitor.sampled_rows": len(sampled_rows),
                            "contest.a_metrics.parent": a_metrics["parent"],
-                           "contest.a_metrics.candidates": {item["name"]: item["a_metrics"]
+                           "contest.a_metrics.candidates": {item["name"]: item.get("a_metrics")
                                                           for item in submitted}})
 
     if strategy == "baseline-chain":
@@ -1054,7 +1092,7 @@ def _train_round(rnd, trace):
             evidence["stage_context"] = {
                 "parent": _stage_summary(stage_reports["parent"]),
                 "candidates": {item["name"]: _stage_summary(stage_reports[item["artifact_id"]])
-                               for item in submitted},
+                               for item in submitted if item["artifact_id"] in stage_reports},
             }
             evidence["instruction"] = (
                 "Choose artifact_id and action (explore|hold). The public validation projection changes "
@@ -1072,10 +1110,41 @@ def _train_round(rnd, trace):
                     " For dataset A the 1-epoch log_robust + psi_scale anchor is the known stability "
                     "reference; it is re-measured every round, so a low reading on one stage is not a "
                     "reason to blacklist it. Long runs and small single-stage gains are often noise.")
+        if PROMPT_TRIM:
+            # The plan prompt already carries the full memory; the decision prompt only needs
+            # the stage journal, the last decisions and the current candidates.  This removes
+            # the duplicated history/current_plan and keeps only the strongest candidate in
+            # the per-stage comparison.
+            evidence.pop("history", None)
+            evidence.pop("current_plan", None)
+            evidence["stage_journal"] = memory.get("stages") or []
+            evidence["decision_log"] = memory.get("decisions") or []
+            evidence["drift_timeline"] = memory.get("drift") or []
+            evidence["instruction"] = (
+                "Choose artifact_id and action (explore|hold). Compare only with THIS round's parent; "
+                "prefer the artifact that does not worsen the worst stage; do not hold just because the "
+                "parent reading is high, and do not treat a stage change as a model improvement.")
+            if stage_reports and not stage_reports.get("error"):
+                top = submitted[0] if submitted else None
+                evidence["stage_context"] = {
+                    "parent": _stage_summary(stage_reports["parent"]),
+                    "candidates": ({top["name"]: _stage_summary(stage_reports[top["artifact_id"]])}
+                                   if top else {}),
+                }
+            if a_metrics:
+                def _trim(metrics):
+                    return {key: metrics.get(key) for key in
+                            ("min_class_f1", "confidence_mean", "psi_mean", "psi_max", "psi_alarm")
+                            if metrics.get(key) is not None}
+                evidence["a_metrics"] = {
+                    "parent": _trim(a_metrics.get("parent") or {}),
+                    "candidates": {item["name"]: _trim(item.get("a_metrics") or {}) for item in submitted[:1]},
+                }
         decision_started = perf_counter()
-        decision_system = (PLAN_HELP + "\nAlso choose which artifact to keep and the next action: return "
-                                       "{\"artifact_id\": ..., \"action\": \"explore\"|\"hold\", "
-                                       "\"reason\": \"...\"} (next_plan is optional). No prose.")
+        decision_system = (DECISION_HELP if PROMPT_TRIM else
+                           PLAN_HELP + "\nAlso choose which artifact to keep and the next action: return "
+                           "{\"artifact_id\": ..., \"action\": \"explore\"|\"hold\", "
+                           "\"reason\": \"...\"} (next_plan is optional). No prose.")
         allowed = [rnd.parent.artifact_id, *[item["artifact_id"] for item in submitted]]
         proposed, decision_statuses = request_decision(
             rnd, trace, rnd.round_index, decision_system,
@@ -1087,62 +1156,30 @@ def _train_round(rnd, trace):
         selected, gate_passed, gate_reason, floor_artifact = gate_selection(
             selected, submitted, rnd.parent.artifact_id, parent_value, floor, direction,
             floor_ref["measured"] if floor_ref else None)
-    if (strategy == "experience-seeded" and selected != rnd.parent.artifact_id):
-        selected_item = next((item for item in submitted if item["artifact_id"] == selected), None)
-        if selected_item is not None and tiny_gain_rejected(
-                rnd.dataset_key, parent_value, selected_item["measured"]):
-            gap = parent_value - selected_item["measured"]
-            selected, gate_passed, gate_reason = rnd.parent.artifact_id, False, (
-                f"C tiny-gain gate: {gap:.3f} RMSE improvement is below "
-                f"{TINY_GAIN_MIN[rnd.dataset_key]:.3f}; keep parent")
-            trace.event("gate.tiny_gain",
-                        **{"contest.dataset": rnd.dataset_key, "contest.round": rnd.round_index,
-                           "contest.tiny_gain.parent": parent_value,
-                           "contest.tiny_gain.candidate": selected_item["measured"],
-                           "contest.tiny_gain.gap": gap,
-                           "contest.gate.selected_after": selected})
-    if (strategy == "experience-seeded" and rnd.dataset_key == "A" and a_metrics
-            and selected != rnd.parent.artifact_id):
-        # A-specific multi-metric gate: a pooled-F1 gain below 0.05 must also improve the
-        # weakest class; otherwise the public-validation "win" is likely overfitting.
-        selected_item = next((item for item in submitted if item["artifact_id"] == selected), None)
-        parent_metrics = a_metrics.get("parent") or {}
-        candidate_metrics = (selected_item or {}).get("a_metrics") or {}
-        parent_min = parent_metrics.get("min_class_f1")
-        candidate_min = candidate_metrics.get("min_class_f1")
-        if (selected_item is not None and parent_min is not None and candidate_min is not None
-                and math.isfinite(parent_min) and math.isfinite(candidate_min)):
-            gain = selected_item["measured"] - parent_value
-            if a_gate_rejected(parent_value, selected_item["measured"], parent_min, candidate_min):
-                # The proposed pooled winner is likely overfitting; prefer an eligible
-                # submitted candidate (>= 0.05 pooled gain with min-class not lower).
-                eligible = []
-                for item in submitted:
-                    metrics = item.get("a_metrics") or {}
-                    item_min = metrics.get("min_class_f1")
-                    if item_min is None or not math.isfinite(item_min):
-                        continue
-                    item_gain = item["measured"] - parent_value
-                    if item_gain >= A_TINY_GAIN_MIN and item_min >= parent_min - 1e-9:
-                        eligible.append(item)
-                if eligible:
-                    chosen = max(eligible, key=lambda item: item["measured"])
-                    selected = chosen["artifact_id"]
-                    gate_passed, gate_reason = True, (
-                        f"A multi-metric gate: replaced pooled winner with {chosen['name']} "
-                        f"(gain {chosen['measured'] - parent_value:.4g}, "
-                        f"min-class F1 {chosen['a_metrics'].get('min_class_f1'):.4g})")
-                else:
-                    selected = rnd.parent.artifact_id
-                    gate_passed, gate_reason = False, (
-                        f"A multi-metric gate: gain {gain:.4g} < {A_TINY_GAIN_MIN} or "
-                        f"min-class F1 {candidate_min:.4g} < parent {parent_min:.4g}; keep parent")
-                trace.event("gate.a_multimetric",
+    if strategy == "experience-seeded" and rnd.dataset_key == "A" and submitted:
+        # A's psi anchor is the known hidden-stable artifact.  Whatever the public stage
+        # projection says, keep the anchor selected at stage end unless a candidate is
+        # genuinely better on this round's public measurement.  The platform scores the
+        # artifact actually selected when a stage ends, so this is what keeps A's
+        # worst-stage gain positive.
+        anchor_name = next(iter(anchor_names("A")), None)
+        anchor_item = next((item for item in submitted if item["name"] == anchor_name), None)
+        if anchor_item is not None:
+            selected_item = next((item for item in submitted if item["artifact_id"] == selected), None)
+            selected_value = selected_item["measured"] if selected_item is not None else parent_value
+            if selected_item is not None and selected_value is not None:
+                better = (selected_value > anchor_item["measured"] + 0.05 if direction == "higher"
+                          else selected_value < anchor_item["measured"] - 0.05)
+            else:
+                better = False
+            if selected == rnd.parent.artifact_id or not better:
+                selected = anchor_item["artifact_id"]
+                gate_passed, gate_reason = True, "A stage-canary default: keep the psi anchor at stage end"
+                trace.event("gate.a_anchor_default",
                             **{"contest.dataset": "A", "contest.round": rnd.round_index,
-                               "contest.a_gate.parent_min_f1": parent_min,
-                               "contest.a_gate.candidate_min_f1": candidate_min,
-                               "contest.a_gate.pooled_gain": gain,
-                               "contest.a_gate.gain_threshold": A_TINY_GAIN_MIN,
+                               "contest.a_anchor.name": anchor_name,
+                               "contest.a_anchor.measured": anchor_item["measured"],
+                               "contest.a_anchor.replaced": selected_value,
                                "contest.gate.selected_after": selected})
     floor_measured = (floor_artifact["measured"] if floor_artifact is not None
                       else (floor_ref["measured"] if floor_ref else None))

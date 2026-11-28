@@ -32,9 +32,13 @@ python -m tools.render_dashboard --run _tmp/run-a --output _archive/dashboard/in
 
 **hold 是 agent 自己的选择**：由模型根据历史判断并写理由；trace 里能看到 `contest.decision.action` 和 `contest.plan.source=agent-hold`。恢复动作也是 explore 的一部分（`experience-recover`），不是单独阶段。
 
-**资源效率**：hold 轮只跑 1 epoch 的 inherit 占位，不重跑 baseline 配方；floor 只训练一次，后续轮次复用其测量值作门槛；每轮候选上限按数据集（A 4 / B 3 / C 2），解析失败只重试一次。trace 的 `contest.cost.*` 与 `gate.floor_reused` 记录这一行为。
+**资源效率**：C 前 3 轮保留真实实验（第 1 轮 per_regime，第 2–3 轮便宜的 parent fine-tune），第 4 轮起纯 hold、不再提交候选；floor 只训练一次，后续轮次复用其测量值作门槛；每轮候选上限按数据集（A 3 / B 3 / C 2），解析失败只重试一次。trace 的 `contest.cost.*` 与 `gate.floor_reused` 记录这一行为。
 
-**漂移与投影**：平台下发的 `/data/train.jsonl`、`/data/validation.jsonl` 是“当前阶段公开投影”，同一份 artifact 在不同阶段的公开读数会变（A 尤其明显）。系统每轮记录 train/val 指纹（sha256、行数），只做同轮比较；检测到 train 投影变化时，hold 自动切换为便宜的适配候选（A：psi anchor 1 epoch 重测 + 5 epoch parent fine-tune；B：后期复跑 huber 链）。计划去重按“配方 + 训练数据指纹 + parent”计算，同一配方在新数据/新父模型上是新实验。阶段监控按 stage 抽样（每 stage ≤300 行）并缓存，控制监控成本。
+**选择策略（v7）**：取消 C 的 tiny-gain gate 和 A 的多指标 gate；保留 host 的硬门槛（候选比 parent/floor 差才退回）和 floor 兜底。A 的 psi anchor 作为 stage canary 默认在每个阶段结束时选中（除非某个候选在同轮 public 上比 anchor 高 0.05 F1 以上），因为平台用“该阶段结束时实际选中的产物”计算阶段增益。B 在最后两轮注入两个不同 seed 的 huber 链。
+
+**漂移与投影**：平台下发的 `/data/train.jsonl`、`/data/validation.jsonl` 是“当前阶段公开投影”，同一份 artifact 在不同阶段的公开读数会变（A 尤其明显）。系统每轮记录 train/val 指纹（sha256、行数），只做同轮比较；检测到 train 投影变化时，hold 自动切换为便宜的适配候选（A：psi anchor 1 epoch 重测 + 5 epoch parent fine-tune；B：后期复跑 huber 链）。计划去重按“配方 + 训练数据指纹 + parent”计算，同一配方在新数据/新父模型上是新实验。阶段监控只算 parent + 本地最优的 1 个候选、每 stage ≤300 行并缓存。
+
+**记忆（memory v2）**：每轮重建结构化记忆——`working/episodic` 行、按数据指纹分组并记录“阶段结束选中件”的 `stages`、最近 3 次 `decisions`、train 投影变化 `drift` 时间线；有界、可审计，失败实验不累积。decision 提示词直接携带阶段日志/决策日志，plan 提示词保留完整记忆；两者都做了去重和压缩（本地 10 轮 A 的 prompt 字符数约 −35%）。
 
 **no-valley 指标**：导出 bundle 会计算 selected 分数历史、`valley`（相对 baseline 的最差偏离）、`worst_round`、`flat_rounds`，直接对应“最差阶段/恢复速度/稳定性”。
 

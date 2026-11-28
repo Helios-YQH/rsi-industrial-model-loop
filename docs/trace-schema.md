@@ -100,6 +100,8 @@ spans = list(read_trace(run_dir / "trace.jsonl"))
 | `recovery.action` | 恢复动作 | `contest.recovery.action`（replay/psi/regime/retrain/rollback/hold）、`contest.recovery.reason`、`contest.recovery.from_round` |
 | `deploy.check` | 上线判定 | `contest.deploy.candidate`、`contest.deploy.parent_value`、`contest.deploy.new_value`、`contest.deploy.margin`、`contest.deploy.passed`、`contest.deploy.decision`（deploy/rollback/hold） |
 | `gate.check` | 保留/门槛检查 | `contest.gate.passed`、`contest.gate.reason`、`contest.gate.parent`、`contest.gate.selected_before`、`contest.gate.selected_after`、`contest.gate.floor_measured`、`contest.gate.floor_reused` |
+| `gate.a_anchor_default` | A 的 stage canary 默认选中（v7） | `contest.a_anchor.name`、`contest.a_anchor.measured`、`contest.a_anchor.replaced`、`contest.gate.selected_after` |
+| `memory.snapshot` | 本轮有界记忆快照（v7 起 memory v2） | `contest.memory.mode`（compact/compact-v2）、`contest.memory.rounds`、`contest.memory.chars`、`contest.memory.text` |
 | `rollback` | 回滚记录 | `contest.rollback.from`、`contest.rollback.to`、`contest.rollback.reason` |
 | `cost.summary` | 成本 | `contest.cost.labels`、`contest.cost.train_rows`、`contest.cost.tokens_input`、`contest.cost.tokens_output`、`contest.cost.wall_seconds` |
 | `stage.stream` | 模拟漂移流的阶段到达事件（仅内部开发） | `contest.stream.stage`、`contest.stream.rows`、`contest.stream.source`（`public` 或内部代理） |

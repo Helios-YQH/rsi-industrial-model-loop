@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from app.baseline_runtime import INPUTS
 from app.contest_submission import verify_candidate
-from app.plan import default_jobs, dedupe_plan, ensure_floor, job_hash, validate_plan
+from app.plan import MAX_JOBS, default_jobs, dedupe_plan, ensure_floor, job_hash, validate_plan
 from app.trainer import predict_scores, train_job
 
 
@@ -80,7 +80,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(len(merged_again), 2)
         # The default limit is the global maximum.
         bigger, _ = ensure_floor(plan, floor)
-        self.assertEqual(len(bigger), 4)
+        self.assertEqual(len(bigger), MAX_JOBS)
 
     def test_dedupe_is_scoped_to_the_training_projection(self):
         job = {"name": "a", "epochs": 10, "prep": "robust"}

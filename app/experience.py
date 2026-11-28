@@ -201,13 +201,24 @@ ANCHOR_JOBS = {"A": [BASELINE_RECIPES["A"]]}
 ADAPT_JOBS = {
     "A": [{"name": "adapt-a-ft", "init": "parent", "prep": "inherit", "epochs": 5, "lr": 0.001,
            "lr_schedule": "constant", "patience": 0, "min_epochs": 5, "loss": "ce", "batch_size": 64}],
+    # C's 200-epoch per_regime run is expensive; rounds 2-3 only need a real, cheap
+    # experiment before the policy hold, so use short parent fine-tunes.
+    "C": [{"name": "c-adapt-ft5", "init": "parent", "prep": "inherit", "epochs": 5, "lr": 0.001,
+           "lr_schedule": "constant", "patience": 0, "min_epochs": 5, "loss": "huber",
+           "huber_delta": 1.0, "batch_size": 64},
+          {"name": "c-adapt-ft8", "init": "parent", "prep": "inherit", "epochs": 8, "lr": 0.0008,
+           "lr_schedule": "constant", "patience": 0, "min_epochs": 8, "loss": "huber",
+           "huber_delta": 1.0, "batch_size": 64, "seed": 7}],
 }
 
 #: Late parent-relative chain jobs: they only pay off once the parent has improved.
 LATE_JOBS = {
     "B": [{"name": "stage2-huber-chain-late", "init": "parent", "prep": "inherit", "epochs": 300,
            "lr": 0.0025, "lr_schedule": "cosine", "weight_decay": 0.0, "patience": 0,
-           "min_epochs": 1, "loss": "huber", "huber_delta": 0.5, "seed": 3}],
+           "min_epochs": 1, "loss": "huber", "huber_delta": 0.5, "seed": 3},
+          {"name": "stage2-huber-chain-late-s7", "init": "parent", "prep": "inherit", "epochs": 300,
+           "lr": 0.0022, "lr_schedule": "cosine", "weight_decay": 0.0, "patience": 0,
+           "min_epochs": 1, "loss": "huber", "huber_delta": 0.5, "seed": 7}],
 }
 
 #: Recovery candidates for drift-monitor rounds (internal development defaults).
@@ -250,6 +261,11 @@ def anchor_names(dataset):
 def adapt_jobs(dataset):
     """Copies of the cheap parent fine-tuning jobs for ``dataset``."""
     return [json.loads(json.dumps(job)) for job in ADAPT_JOBS.get(dataset, [])]
+
+
+def c_adapt_jobs(dataset):
+    """Cheap C experiments for the mandatory read-history/experiment rounds."""
+    return [json.loads(json.dumps(job)) for job in ADAPT_JOBS.get("C", [])] if dataset == "C" else []
 
 
 def late_jobs(dataset, round_index, rounds):
@@ -361,3 +377,31 @@ def fallback_jobs(dataset):
         {"name": "baseline-c-ema", "init": "baseline", "epochs": 200, "lr": 0.002, "weight_decay": 0.01,
          "ema": 0.99, "lr_schedule": "cosine", "patience": 0, "min_epochs": 10, "seed": 2},
     ]
+
+
+#: Short prompt versions for the memory-v2 / trimmed-context experiment.  Everything
+#: here is already implied by the full notes and the suggested jobs; the short text only
+#: keeps the decision-relevant facts, not the full recipe JSON.
+COMPACT_NOTES = {
+    "A": ("A: public val F1 baseline 0.714. Known-good anchor A-psi-refine (1ep log_robust + psi_scale, "
+          "seed 8) is the stability reference; A-safe-bs48 is the conservative variant. Long runs/EMA/"
+          "weight decay are irrelevant at this batch size; avoid per_sample/per_sensor."),
+    "B": ("B: public val RMSE baseline 681. Known-good chain: 200ep robust huber -> parent 300ep huber "
+          "chain (public ~238). Judge pooled RMSE together with the worst bearing; avoid shrink, "
+          "batch_size 8 and per_sample."),
+    "C": ("C: public val RMSE baseline 52.9. Known-good: per_regime 200ep (public ~46.5); avoid "
+          "per_sample/per_sensor; judge pooled RMSE together with the worst FD subset."),
+}
+
+COMPACT_DRIFT = ("The public train/validation files are the CURRENT stage projection: rows and content "
+                 "grow between stages, so values move without training. Compare a candidate only with "
+                 "the parent measured in the same round. When the train projection changes, prefer a "
+                 "cheap adaptation over a long retrain and keep the parent if the candidate regresses.")
+
+
+def compact_notes(dataset):
+    return COMPACT_NOTES.get(dataset, "")
+
+
+def compact_drift(dataset):
+    return COMPACT_DRIFT

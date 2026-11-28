@@ -10,8 +10,8 @@ import hashlib
 import json
 import re
 
-MAX_JOBS = 4
-JOBS_PER_DATASET = {"A": 4, "B": 3, "C": 2}
+MAX_JOBS = 3
+JOBS_PER_DATASET = {"A": 3, "B": 3, "C": 2}
 
 
 def job_limit(dataset):
