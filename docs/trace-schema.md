@@ -87,7 +87,7 @@ spans = list(read_trace(run_dir / "trace.jsonl"))
 - 原始 `trace.jsonl` 留在 `runs/<run_id>/`（gitignore），含 prompt/response 原文与分析用上下文。
 - 入库的只有 `results/published/<run_id>/trace-<dataset>.md`：裁剪后的上下文摘要 + 指标 + 决策，不写 API key / 完整数据行。
 
-## 漂移流闭环 span（2026-11-25 起）
+## 漂移流闭环 span（2026-11-29 v7 起）
 
 比赛评分里的“最差阶段与恢复速度/稳定性/资源效率”对应下面这些 span；每轮的 `round` 是父 span。
 
@@ -102,6 +102,12 @@ spans = list(read_trace(run_dir / "trace.jsonl"))
 | `gate.check` | 保留/门槛检查 | `contest.gate.passed`、`contest.gate.reason`、`contest.gate.parent`、`contest.gate.selected_before`、`contest.gate.selected_after`、`contest.gate.floor_measured`、`contest.gate.floor_reused` |
 | `gate.a_anchor_default` | A 的 stage canary 默认选中（v7） | `contest.a_anchor.name`、`contest.a_anchor.measured`、`contest.a_anchor.replaced`、`contest.gate.selected_after` |
 | `memory.snapshot` | 本轮有界记忆快照（v7 起 memory v2） | `contest.memory.mode`（compact/compact-v2）、`contest.memory.rounds`、`contest.memory.chars`、`contest.memory.text` |
+
+v7 补充约定：
+
+- `round.plan` 的 `contest.plan.source` 可为 `experience-suggested` / `experience-recover` / `agent-hold` / `drift-hold` / `policy-hold` / `c-adapt`；`policy-hold` 时 `contest.plan.jobs=[]`，该轮没有 `train.job`（C 第 4 轮起零训练 hold）。
+- decision prompt 在 v7 带 `stage_journal`、`decision_log`、`drift_timeline`；plan prompt 的 `history` 是 memory v2（含 `stages`/`decisions`/`drift`）。
+- `agent.plan` / `agent.decision` 仍记录 `contest.prompt.system`、`contest.prompt.user`、`contest.request.max_tokens`、`contest.request.optional_fields`、`contest.plan.parse_status` / `contest.decision.parse_status`。
 | `rollback` | 回滚记录 | `contest.rollback.from`、`contest.rollback.to`、`contest.rollback.reason` |
 | `cost.summary` | 成本 | `contest.cost.labels`、`contest.cost.train_rows`、`contest.cost.tokens_input`、`contest.cost.tokens_output`、`contest.cost.wall_seconds` |
 | `stage.stream` | 模拟漂移流的阶段到达事件（仅内部开发） | `contest.stream.stage`、`contest.stream.rows`、`contest.stream.source`（`public` 或内部代理） |

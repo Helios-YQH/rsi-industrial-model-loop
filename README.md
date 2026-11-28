@@ -8,7 +8,7 @@
 
 ```powershell
 python -m tools.prepare_inputs          # 从 _archive/vendor/ 解包官方数据到 inputs/（不进 git）
-python -m unittest discover -s tests    # 160 个单元测试
+python -m unittest discover -s tests    # 172 个单元测试
 python -m tools.run_local_harness --datasets A --rounds 10 --strategy experience-seeded --fast-measure --output _tmp/run-a
 python -m tools.show_trace --run _tmp/run-a
 python -m tools.trace_audit --run _tmp/run-a --require-monitor
@@ -44,7 +44,7 @@ python -m tools.render_dashboard --run _tmp/run-a --output _archive/dashboard/in
 
 ## 可观测性
 
-- `trace.jsonl` 记录 `round / agent.plan / agent.decision / train.job / host.measure / monitor.stage / drift.alarm / diagnose.attribution / recovery.action / deploy.check / rollback / cost.summary`。
+- `trace.jsonl` 记录 `round / data.fingerprint / agent.plan / agent.decision / train.job / host.measure / monitor.stage / drift.alarm / diagnose.attribution / recovery.action / deploy.check / gate.check / gate.a_anchor_default / memory.snapshot / rollback / cost.summary`。
 - `tools/show_trace.py` 渲染每轮时间线和阶段/告警/恢复/成本汇总。
 - `tools/trace_audit.py` 输出截断、非法解析、回退、重复配置、阶段指标、告警/回滚与成本，`--require-monitor` 可强制要求漂移闭环记录。
 - `tools/export_trace.py` 把一次运行落成可审计的 trace bundle（完整 span、逐轮决策、阶段/恢复/成本报告、选中曲线、manifest sha256），文件选型见 [docs/trace-files.md](docs/trace-files.md)。
@@ -54,23 +54,31 @@ python -m tools.render_dashboard --run _tmp/run-a --output _archive/dashboard/in
 
 ## 公开验证结果
 
-| 数据集 | 静态基线 | 本系统最终（公开验证） | 主要指标 |
+以下为最近一次 10 轮 campaign 的**公开验证**结果（最终选中 artifact；不代表平台隐藏评测分数）：
+
+| 数据集 | 静态基线 | 最终选中（公开验证） | 说明 |
 |---|---|---|---|
-| A 气体六类 | Macro-F1 0.7140 | **0.7173** | 探索峰值 0.7484；最终交付为更稳定的 artifact |
-| B 轴承 RUL | RMSE 681.16 | **252.12** | 最差轴承 262.51（基线 710.81） |
-| C 涡扇 RUL | RMSE 52.87 | **46.45** | 最差子集 FD004 55.33（基线约 63.24）；agent 峰值为 46.232 |
+| A 气体六类（Macro-F1） | 0.7140 | **0.9192** | 训练中公开峰值 0.9623；v7 以 psi anchor 作为阶段结束默认选中 |
+| B 轴承 RUL（RMSE 分钟） | 681.16 | **246.50** | 最后两轮多 seed huber 链；MAE 181.60 |
+| C 涡扇 RUL（RMSE 循环） | 52.87 | **46.45** | 前 3 轮真实实验后 hold；MAE 32.61 |
 
-三个 10 轮 campaign 均完整完成，trace 记录了阶段指标、告警和恢复动作。
+三个 10 轮 campaign 均完整完成，trace 记录了数据指纹、阶段指标、告警和恢复动作。
 
-## 4B / 27B ablation
+## 镜像
 
-| 数据集 | 4B 探索峰值 | 27B 探索峰值 | 最终交付 |
-|---|---|---|---|
-| A | 0.7409 | 0.7484 | 0.7173 |
-| B | 252.12 | 252.12 | 252.12 |
-| C | 46.232（agent 峰值） | 46.43 | 46.45 |
+| | |
+|---|---|
+| 镜像 | `rsi-industrial-model-loop:20261125-v7` |
+| build id | `CONTEST_BUILD_ID=20261125-v7` |
+| image id | `sha256:4177611177c2a20cd14188c041bb73eccfc50bd484c7e1cb1729c1a616fb7086` |
+| tar | `deploy/image/rsi-industrial-model-loop-20261125-v7.tar` |
+| tar sha256 | `DF110AB2DD758DF5A1E5C5E12939881A1D9837C178A9FC757FAA49E716DC3C54` |
 
-小模型与 27B 在最终交付上没有实质差别；4B 的 token 与耗时更低，适合作为默认选择。
+镜像与 manifest 的完整说明见 [deploy/image/manifest.json](deploy/image/manifest.json)；v6 tar 归档在 `_archive/image/`。
+
+## 模型选择：4B / 27B
+
+本地和平台试运行对比过 4B 与 27B。B/C 上两者最终表现接近，但 **A 上 4B 明显更不稳定**（隐藏表现显著低于 27B），而 A 的 psi anchor 是 v7 的关键机制。因此默认选择 **27B**；4B 只保留为低成本 ablation，不作为交付版本。
 
 ## 目录
 

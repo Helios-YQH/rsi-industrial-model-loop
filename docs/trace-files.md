@@ -30,15 +30,16 @@
 一行一个 span，保留：
 
 - `trace_id` / `span_id` / `parent_span_id` / `start_ms` / `end_ms` / `status`；
-- `round`、`agent.plan`、`agent.decision`：system/user prompt、模型返回、usage、finish_reason、attempt、parse status；
-- `round.plan`：阶段（explore/hold）、plan source、jobs、计划裁剪；
-- `agent.decision` 的 `action`：agent 自己选择 explore 或 hold（hold 不是固定轮次）；
+- `data.fingerprint`：当前 train/val 的 sha256、行数、上一轮 train sha、是否变化；
+- `round`、`agent.plan`、`agent.decision`：system/user prompt、模型返回、usage、finish_reason、attempt、parse status；v7 的 decision prompt 带 `stage_journal` / `decision_log` / `drift_timeline`，plan prompt 带 memory v2；
+- `round.plan`：阶段（explore/hold）、plan source、jobs、计划裁剪；`source=policy-hold` 时 `jobs=[]`，该轮没有 `train.job`；
+- `agent.decision` 的 `action`：agent/控制器自己选择 explore 或 hold（hold 不是固定轮次）；
 - `train.job`：job 配置 hash、epochs、seed、checkpoint sha、history 路径、训练前后验证；
 - `host.measure`：宿主独立测量值（不是训练脚本自报）；
-- `monitor.stage`：每个阶段（A batch / B bearing / C subset）的分数与 n，以及 mean/worst/std/worst_stage；
-- `drift.alarm`、`diagnose.attribution`、`recovery.action`、`deploy.check`、`rollback`；
-- `cost.summary`：labels/train_rows/tokens/wall。
-- `memory.snapshot`：读到的 history ids 与压缩记忆。
+- `monitor.stage`：每个阶段（A batch / B bearing / C subset）的分数与 n，以及 mean/worst/std/worst_stage；v7 只对 parent + 本地最优的 1 个候选计算；
+- `drift.alarm`、`diagnose.attribution`、`recovery.action`、`deploy.check`、`gate.check`、`gate.a_anchor_default`、`rollback`；
+- `cost.summary`：labels/train_rows/tokens/wall；
+- `memory.snapshot`：读到的 history ids 与有界记忆；v7 的 `contest.memory.mode=compact-v2`，`contest.memory.text` 内含 `stages`（按数据指纹分组、记录阶段结束选中件）、`decisions`（最近 3 次）、`drift`（train 投影变化时间线）。
 
 不写入：原始数据集、checkpoint 二进制、API key、外部隐藏数据。
 
@@ -57,6 +58,8 @@
  "stages":{"FD001":37.0,...},"stage_stats":{"mean":65.9,"worst":79.3,"std":10.9},
  "cost":{"tokens_input":4842,"wall_seconds":46.2}}
 ```
+
+v7 的零训练 hold 轮（C 第 4 轮起）：`"phase":"hold","plan":[],"candidates":[],"selected":"<parent>"`，没有 `train.job`，只有 heartbeat 模型调用和 parent 的阶段监控。
 
 ### `summary.json`
 
@@ -97,9 +100,9 @@ python -m tools.log_final_curves --mode offline --root <run-dir>
 # 在线（需要 key）；一条命令把 round 曲线 + 逐 epoch 曲线写入同一个 group
 $env:SWANLAB_API_KEY = "<key>"
 python -m tools.log_campaign --run <run-dir> `
-  --project Beijing_AI_contest_driftloop --group drift-loop-2026-11-25 `
-  --tags drift-loop A 4B campaign `
-  --description "A 4B 10-round experience-seeded campaign"
+  --project Beijing_AI_contest_driftloop --group drift-loop-2026-11-29 `
+  --tags drift-loop A 27B campaign `
+  --description "A 27B 10-round experience-seeded campaign"
 ```
 
 - `--group` 用于把同一 campaign 的 A/B/C 记录放在一起；`--tags` 标记 dataset/model/类型；`--description` 写清实验目的和最终指标。
@@ -108,7 +111,7 @@ python -m tools.log_campaign --run <run-dir> `
 - `log_final_curves`：每个被选中的候选一条逐 epoch 曲线（`train/loss`、`train/lr`、`validation/<metric>`），与 `curves/` 文件一致。
 - 去重：`registry.dedupe_key` + `results/swanlab-import/index.jsonl`，重复运行不会产生重复 SwanLab run；offline/online 分别索引。
 
-## 5. HTML 总看板
+## 4. HTML 总看板
 
 `tools.render_dashboard.py` 从一次或多次 Harness run 生成自包含 HTML（无 CDN/外部 JS）：
 
