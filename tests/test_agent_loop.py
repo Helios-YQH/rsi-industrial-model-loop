@@ -2,8 +2,9 @@
 import json
 import unittest
 
-from app.contest_submission import (a_gate_rejected, floor_reference, gate_selection, parse_decision,
-                                    parse_status, plan_diff, tiny_gain_rejected, _json_payload)
+from app.contest_submission import (a_gate_rejected, b_late_choice, c_hold_decision, floor_reference,
+                                    gate_selection, parse_decision, parse_status, plan_diff,
+                                    tiny_gain_rejected, _json_payload)
 from app.experience import (SUGGESTED_STARTING_POINTS, baseline_recipes, suggested_plan,
                             experience_notes, fallback_jobs, lock_plan, submission_default)
 from app.plan import job_hash
@@ -128,6 +129,50 @@ class StartingPointsTest(unittest.TestCase):
         self.assertEqual(lock[0]["epochs"], 1)
         self.assertEqual(lock[0]["init"], "parent")
         self.assertTrue(SUGGESTED_STARTING_POINTS["A"])
+
+
+class BSummerLateChoiceTest(unittest.TestCase):
+    def item(self, name, measured, artifact_id=None):
+        return {"name": name, "artifact_id": artifact_id or f"id-{name}", "measured": measured,
+                "job": {"name": name}}
+
+    def test_adopts_late_chain_within_one_percent_of_parent(self):
+        parent = "parent"
+        late = self.item("stage2-huber-chain-late", 249.0)
+        chosen = b_late_choice(parent, [late], parent, 248.0)
+        self.assertEqual(chosen["artifact_id"], "id-stage2-huber-chain-late")
+
+    def test_keeps_parent_when_late_chain_is_far_worse(self):
+        parent = "parent"
+        late = self.item("stage2-huber-chain-late", 252.0)
+        self.assertIsNone(b_late_choice(parent, [late], parent, 248.0))
+
+    def test_keeps_clearly_better_candidate(self):
+        parent = "parent"
+        late = self.item("stage2-huber-chain-late", 249.0)
+        better = self.item("adapt", 244.0)
+        self.assertIsNone(b_late_choice(better["artifact_id"], [late, better], parent, 248.0))
+
+    def test_no_late_chain_is_a_noop(self):
+        self.assertIsNone(b_late_choice("parent", [self.item("adapt", 240.0)], "parent", 248.0))
+
+
+class CHoldDecisionTest(unittest.TestCase):
+    def test_no_hold_before_three_experiment_rounds(self):
+        self.assertIsNone(c_hold_decision("C", 3, data_changed=True))
+        self.assertIsNone(c_hold_decision("A", 5, data_changed=True))
+
+    def test_zero_training_hold_without_data_change(self):
+        plan, policy_hold, source = c_hold_decision("C", 5, data_changed=False)
+        self.assertEqual(plan, [])
+        self.assertTrue(policy_hold)
+        self.assertEqual(source, "policy-hold")
+
+    def test_cheap_recovery_on_data_change(self):
+        plan, policy_hold, source = c_hold_decision("C", 5, data_changed=True)
+        self.assertEqual([job["name"] for job in plan], ["c-adapt-ft5"])
+        self.assertFalse(policy_hold)
+        self.assertEqual(source, "c-recover")
 
 
 class TinyGainGateTest(unittest.TestCase):

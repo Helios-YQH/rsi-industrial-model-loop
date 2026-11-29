@@ -14,7 +14,7 @@ RUN python -B -m tools.prepare_inputs \
 
 FROM python:3.12-slim-bookworm
 
-ARG CONTEST_BUILD=20261125-v7
+ARG CONTEST_BUILD=20261125-v7.1
 LABEL org.opencontainers.image.title="rsi-industrial-model-loop" \
       org.opencontainers.image.version="${CONTEST_BUILD}"
 

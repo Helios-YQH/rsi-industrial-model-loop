@@ -101,11 +101,12 @@ spans = list(read_trace(run_dir / "trace.jsonl"))
 | `deploy.check` | 上线判定 | `contest.deploy.candidate`、`contest.deploy.parent_value`、`contest.deploy.new_value`、`contest.deploy.margin`、`contest.deploy.passed`、`contest.deploy.decision`（deploy/rollback/hold） |
 | `gate.check` | 保留/门槛检查 | `contest.gate.passed`、`contest.gate.reason`、`contest.gate.parent`、`contest.gate.selected_before`、`contest.gate.selected_after`、`contest.gate.floor_measured`、`contest.gate.floor_reused` |
 | `gate.a_anchor_default` | A 的 stage canary 默认选中（v7） | `contest.a_anchor.name`、`contest.a_anchor.measured`、`contest.a_anchor.replaced`、`contest.gate.selected_after` |
+| `gate.b_late_adopt` | B 的 late chain 1% 容差采用（v7.1） | `contest.b_late.name`、`contest.b_late.measured`、`contest.b_late.parent`、`contest.b_late.replaced`、`contest.gate.selected_after` |
 | `memory.snapshot` | 本轮有界记忆快照（v7 起 memory v2） | `contest.memory.mode`（compact/compact-v2）、`contest.memory.rounds`、`contest.memory.chars`、`contest.memory.text` |
 
 v7 补充约定：
 
-- `round.plan` 的 `contest.plan.source` 可为 `experience-suggested` / `experience-recover` / `agent-hold` / `drift-hold` / `policy-hold` / `c-adapt`；`policy-hold` 时 `contest.plan.jobs=[]`，该轮没有 `train.job`（C 第 4 轮起零训练 hold）。
+- `round.plan` 的 `contest.plan.source` 可为 `experience-suggested` / `experience-recover` / `agent-hold` / `drift-hold` / `policy-hold` / `c-adapt` / `c-recover`；`policy-hold` 时 `contest.plan.jobs=[]`，该轮没有 `train.job`（C 第 4 轮起零训练 hold）。
 - decision prompt 在 v7 带 `stage_journal`、`decision_log`、`drift_timeline`；plan prompt 的 `history` 是 memory v2（含 `stages`/`decisions`/`drift`）。
 - `agent.plan` / `agent.decision` 仍记录 `contest.prompt.system`、`contest.prompt.user`、`contest.request.max_tokens`、`contest.request.optional_fields`、`contest.plan.parse_status` / `contest.decision.parse_status`。
 | `rollback` | 回滚记录 | `contest.rollback.from`、`contest.rollback.to`、`contest.rollback.reason` |

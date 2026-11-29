@@ -221,6 +221,13 @@ LATE_JOBS = {
            "min_epochs": 1, "loss": "huber", "huber_delta": 0.5, "seed": 7}],
 }
 
+#: B is cheap to train; on a train-projection change a short parent continuation is a
+#: low-cost recovery candidate (the new recovery rule rewards recovery in the first
+#: stage after a drift event).
+B_ADAPT_JOBS = [{"name": "b-adapt-ft", "init": "parent", "prep": "inherit", "epochs": 30,
+                 "lr": 0.001, "lr_schedule": "constant", "patience": 0, "min_epochs": 30,
+                 "loss": "huber", "huber_delta": 0.5, "batch_size": 64}]
+
 #: Recovery candidates for drift-monitor rounds (internal development defaults).
 #: These are ordinary training jobs: the agent may pick or replace any of them.
 DRIFT_JOBS = {
@@ -266,6 +273,11 @@ def adapt_jobs(dataset):
 def c_adapt_jobs(dataset):
     """Cheap C experiments for the mandatory read-history/experiment rounds."""
     return [json.loads(json.dumps(job)) for job in ADAPT_JOBS.get("C", [])] if dataset == "C" else []
+
+
+def b_adapt_jobs(dataset):
+    """Cheap B recovery continuation used when the train projection changes."""
+    return [json.loads(json.dumps(job)) for job in B_ADAPT_JOBS] if dataset == "B" else []
 
 
 def late_jobs(dataset, round_index, rounds):

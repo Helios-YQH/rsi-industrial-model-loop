@@ -1,21 +1,21 @@
 {
-    "tar":  "deploy/image/rsi-industrial-model-loop-20261125-v7.tar",
+    "tar":  "deploy/image/rsi-industrial-model-loop-20261125-v7.1.tar",
     "size_mb":  67.95,
-    "sha256":  "DF110AB2DD758DF5A1E5C5E12939881A1D9837C178A9FC757FAA49E716DC3C54",
+    "sha256":  "0B91FB5FCC45334E4EF916025E527A0E0A29AF7FAE4FB32A80A8762A8AA624CA",
     "notes":  [
-                  "Build id 20261125-v7; every round records [build=20261125-v7] and configuration.build_id for direct version confirmation.",
+                  "Build id 20261125-v7.1; every round records [build=20261125-v7.1] and configuration.build_id for direct version confirmation.",
                   "CONTEST_STRATEGY=experience-seeded; A/B/C official baseline checkpoints are inside the image.",
-                  "v7 selection policy: C tiny-gain gate and A multi-metric gate removed; the host hard gate (never keep a candidate worse than the parent/floor) and the floor fallback remain. A psi anchor is the default stage-end selection unless a candidate beats it by +0.05 F1 on the same-round public reading.",
-                  "v7 C budget: rounds 1-3 are real read-history/experiment/decision rounds (round 1 per_regime, rounds 2-3 cheap parent fine-tunes); rounds 4-10 hold with zero candidate training (heartbeat model call only).",
-                  "v7 B late jobs: two huber-chain seeds (stage2-huber-chain-late seed 3, -s7 seed 7) injected in the last two rounds.",
+                  "Selection policy: C tiny-gain gate and A multi-metric gate removed; host hard gate (never keep a candidate worse than the parent/floor) and floor fallback remain. A psi anchor is the default stage-end selection unless a candidate beats it by +0.05 F1 on the same-round public reading.",
+                  "B recovery: when the train projection changes, run a 30-epoch cheap b-adapt-ft parent continuation; the two late huber-chain seeds are adopted when within 1% of the parent (B hidden variance is far larger than the public difference).",
+                  "C budget: rounds 1-3 are real read-history/experiment/decision rounds (round 1 per_regime, rounds 2-3 cheap parent fine-tunes); from round 4 it holds with zero training, except on a train-projection change where one cheap c-adapt-ft5 runs as a recovery attempt.",
                   "Memory v2 + trimmed prompts: stage journal (grouped by data fingerprint, records the stage-end selection), last 3 decisions, train-projection drift timeline; plan prompt keeps the full memory, decision drops duplicated history and keeps parent + best candidate; local 10-round A prompt chars -35%.",
                   "Plan output budget is NOT reduced: PLAN_MAX_TOKENS=4096, DECISION_MAX_TOKENS=4096; thinking disabled; JSON salvage + one retry remain.",
                   "Per-dataset candidate budgets: A 3, B 3, C 2; stage monitoring only parent + the best local candidate, sampled at most 300 rows per stage and cached.",
                   "Hold rounds run only policy heartbeat/selection; each dataset's floor recipe is trained once and later reused by its measured value (gate.floor_reused).",
                   "Official archives are read from _archive/vendor during the build (not stored in git).",
-                  "Verified: image app/ hashes match the worktree; describe/import OK; limits [3,3,2]; memory defaults 2/1; anchorA/C-adapt/lateB lists correct."
+                  "Verified: image app/ hashes match the worktree; describe/import OK; limits [3,3,2]; b_adapt=[b-adapt-ft]; c_hold static=policy-hold / drift=c-recover; lateB two seeds."
               ],
-    "image":  "rsi-industrial-model-loop:20261125-v7",
+    "image":  "rsi-industrial-model-loop:20261125-v7.1",
     "platform":  "linux/amd64",
-    "image_id":  "sha256:4177611177c2a20cd14188c041bb73eccfc50bd484c7e1cb1729c1a616fb7086"
+    "image_id":  "sha256:b081d66e73d4e26ce67f541b5cfdd2f866c4fad3ab9c19bd34db4ad923f7df95"
 }

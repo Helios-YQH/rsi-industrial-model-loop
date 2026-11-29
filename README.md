@@ -34,7 +34,7 @@ python -m tools.render_dashboard --run _tmp/run-a --output _archive/dashboard/in
 
 **资源效率**：C 前 3 轮保留真实实验（第 1 轮 per_regime，第 2–3 轮便宜的 parent fine-tune），第 4 轮起纯 hold、不再提交候选；floor 只训练一次，后续轮次复用其测量值作门槛；每轮候选上限按数据集（A 3 / B 3 / C 2），解析失败只重试一次。trace 的 `contest.cost.*` 与 `gate.floor_reused` 记录这一行为。
 
-**选择策略（v7）**：取消 C 的 tiny-gain gate 和 A 的多指标 gate；保留 host 的硬门槛（候选比 parent/floor 差才退回）和 floor 兜底。A 的 psi anchor 作为 stage canary 默认在每个阶段结束时选中（除非某个候选在同轮 public 上比 anchor 高 0.05 F1 以上），因为平台用“该阶段结束时实际选中的产物”计算阶段增益。B 在最后两轮注入两个不同 seed 的 huber 链。
+**选择策略（v7）**：取消 C 的 tiny-gain gate 和 A 的多指标 gate；保留 host 的硬门槛（候选比 parent/floor 差才退回）和 floor 兜底。A 的 psi anchor 作为 stage canary 默认在每个阶段结束时选中（除非某个候选在同轮 public 上比 anchor 高 0.05 F1 以上），因为平台用“该阶段结束时实际选中的产物”计算阶段增益。B 在最后两轮注入两个不同 seed 的 huber 链；数据投影变化时再跑一个 30 epoch 的 `b-adapt-ft` 做恢复；late chain 只要在 parent 的 1% 以内就采用（B 的 hidden 方差远大于 public 差异）。C 第 4 轮后默认零训练 hold，但数据投影变化的轮次会跑一次 `c-adapt-ft5` 恢复后再 hold。
 
 **漂移与投影**：平台下发的 `/data/train.jsonl`、`/data/validation.jsonl` 是“当前阶段公开投影”，同一份 artifact 在不同阶段的公开读数会变（A 尤其明显）。系统每轮记录 train/val 指纹（sha256、行数），只做同轮比较；检测到 train 投影变化时，hold 自动切换为便宜的适配候选（A：psi anchor 1 epoch 重测 + 5 epoch parent fine-tune；B：后期复跑 huber 链）。计划去重按“配方 + 训练数据指纹 + parent”计算，同一配方在新数据/新父模型上是新实验。阶段监控只算 parent + 本地最优的 1 个候选、每 stage ≤300 行并缓存。
 

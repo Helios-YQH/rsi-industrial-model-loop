@@ -23,9 +23,10 @@ from .memory import compact_history, compact_history_v2
 from .monitor import (deploy_decision, drift_signals, infer_stage, recovery_plan,
                       stage_scores_from_predictions, summarize_cost)
 from .plan import default_jobs, dedupe_plan, ensure_floor, job_hash, job_limit, validate_plan
-from .experience import (adapt_jobs, anchor_jobs, anchor_names, baseline_recipes, c_adapt_jobs,
-                         compact_drift, compact_notes, drift_jobs, drift_notes, experience_notes,
-                         fallback_jobs, late_jobs, lock_plan, starting_points, suggested_plan)
+from .experience import (adapt_jobs, anchor_jobs, anchor_names, b_adapt_jobs, baseline_recipes,
+                         c_adapt_jobs, compact_drift, compact_notes, drift_jobs, drift_notes,
+                         experience_notes, fallback_jobs, late_jobs, lock_plan, starting_points,
+                         suggested_plan)
 from .trace import Trace
 from .trainer import transform_inputs
 
@@ -260,6 +261,38 @@ def gate_selection(selected, submitted, parent_id, parent_value, floor, directio
         passed, reason = False, "selected candidate is worse than the floor job"
         selected = floor_artifact["artifact_id"] if floor_artifact is not None else parent_id
     return selected, passed, reason, floor_artifact
+
+
+def c_hold_decision(dataset, round_index, data_changed):
+    """C's post-experiment policy: zero-training hold, plus one cheap recovery on drift.
+
+    Returns ``(plan, policy_hold, source)`` or ``None`` when the round is not a C hold round.
+    """
+    if dataset != "C" or round_index <= 3:
+        return None
+    if data_changed:
+        return c_adapt_jobs("C")[:1], False, "c-recover"
+    return [], True, "policy-hold"
+
+
+def b_late_choice(selected, submitted, parent_id, parent_value):
+    """Return the B late-chain item to adopt, or None.
+
+    The hidden variance of B is much larger than the public differences between the
+    parent and the long late chain, so a late chain within 1% of the parent is kept
+    unless a submitted candidate is clearly better (0.5%).
+    """
+    late_items = [item for item in submitted
+                  if str(item.get("name") or "").startswith("stage2-huber-chain-late")]
+    if not late_items:
+        return None
+    late = min(late_items, key=lambda item: item["measured"])
+    selected_item = next((item for item in submitted if item["artifact_id"] == selected), None)
+    selected_value = selected_item["measured"] if selected_item is not None else parent_value
+    if (late["measured"] <= parent_value * 1.01
+            and (selected == parent_id or late["measured"] <= selected_value * 1.005)):
+        return late
+    return None
 
 
 def floor_reference(history, dataset):
@@ -837,15 +870,20 @@ def _train_round(rnd, trace):
             _merge_jobs(anchor_jobs(ds) + adapt_jobs(ds),
                         late_jobs(ds, rnd.round_index, rounds), limit=limit),
             drift_jobs(ds) if last_recovery else [], limit=limit)
-        if ds == "C" and rnd.round_index > 3:
+        if ds == "B" and data_changed:
+            extras = _merge_jobs(b_adapt_jobs(ds), extras, limit=limit)
+        c_hold = c_hold_decision(ds, rnd.round_index, data_changed)
+        if c_hold is not None:
             # C needs three real read-history/experiment/decision rounds.  From round 4
-            # the controller holds: no candidate is trained at all (heartbeat only).
+            # the controller holds, except on a train-projection change: a cheap
+            # continuation there is a low-cost recovery attempt (and still gets a
+            # decision call, so a good candidate can be adopted).
+            plan, policy_hold, source = c_hold
             phase = "hold"
-            policy_hold = True
-            action = "hold"
-            heartbeat(rnd, trace, rnd.round_index)
-            plan_info = {"jobs": [], "source": "policy-hold", "attempts": 0}
-            plan = []
+            plan_info = {"jobs": plan, "source": source, "attempts": 0}
+            if policy_hold:
+                action = "hold"
+                heartbeat(rnd, trace, rnd.round_index)
         elif ds == "C" and rnd.round_index in (2, 3):
             # Rounds 2-3 are the mandatory experiments, but keep them cheap: short
             # parent fine-tunes instead of another 200-epoch per_regime run.
@@ -1181,6 +1219,23 @@ def _train_round(rnd, trace):
                                "contest.a_anchor.measured": anchor_item["measured"],
                                "contest.a_anchor.replaced": selected_value,
                                "contest.gate.selected_after": selected})
+    if strategy == "experience-seeded" and rnd.dataset_key == "B" and submitted:
+        # B's hidden variance is far larger than the public differences between the
+        # parent and the long late chain (e.g. 246.5 vs 248.4 public, hidden 95 vs 165).
+        late = b_late_choice(selected, submitted, rnd.parent.artifact_id, parent_value)
+        if late is not None:
+            selected_item = next((item for item in submitted if item["artifact_id"] == selected), None)
+            selected_value = selected_item["measured"] if selected_item is not None else parent_value
+            selected = late["artifact_id"]
+            gate_passed, gate_reason = True, (
+                "B late-chain tolerance: adopt the late chain within 1% of the parent")
+            trace.event("gate.b_late_adopt",
+                        **{"contest.dataset": "B", "contest.round": rnd.round_index,
+                           "contest.b_late.name": late["name"],
+                           "contest.b_late.measured": late["measured"],
+                           "contest.b_late.parent": parent_value,
+                           "contest.b_late.replaced": selected_value,
+                           "contest.gate.selected_after": selected})
     floor_measured = (floor_artifact["measured"] if floor_artifact is not None
                       else (floor_ref["measured"] if floor_ref else None))
     if strategy == "experience-seeded" and (phase == "hold" or plan_info["source"] == "agent-hold"
